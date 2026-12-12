@@ -213,3 +213,26 @@ def test_host_capture_without_vendor_tools(monkeypatch):
     assert fp["cpu"] == {"model": "Apple M4 Pro", "logical_cpus": 12}
     assert fp["gpu"]["models"] == ["Apple M4 Pro"]
     assert fp["memory_bytes"] == 24 * 2**30
+
+
+def test_report_summary_uses_peak_load_and_escapes_category_names():
+    from betterbench.html_report import render_sections
+    run = _wide_results()
+    run["concurrency"][1]["aggregate_tps"] = 900
+    run["single_stream"]["<fast>"] = run["single_stream"].pop("code")
+    run["single_stream"]["<fast>"][0]["decode_tps"] = 250
+    sections = render_sections(run)
+    assert "&lt;fast&gt;" in sections["header"]
+    assert "900.0 tok/s</strong> with <strong>4</strong>" in sections["header"]
+    assert "Total at 8 concurrent" in sections["tiles"]
+    assert "Concurrency 4: 900.0 tok/s" in sections["tiles"]
+
+
+def test_report_summary_skips_ties_and_incomplete_series():
+    from betterbench.html_report import render_sections
+    run = _wide_results()
+    del run["concurrency"], run["prefill"]
+    sections = render_sections(run)
+    assert 'class="finding"' not in sections["header"]
+    assert "Total at" not in sections["tiles"]
+    assert 'class="profile"' not in render_sections(_results(1))["tiles"]

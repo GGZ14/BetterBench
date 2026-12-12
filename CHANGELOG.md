@@ -1,5 +1,21 @@
 # Changelog
 
+## 26.12.1.1
+
+### Redesigned benchmark reports
+
+- The standalone HTML report opens in a graphite theme with coral and cyan
+  charts. Use the theme switch to read it in light mode. Printing uses a
+  light background automatically.
+- A compact header keeps the model, benchmark host hardware and run settings
+  together. When the data supports it, the summary identifies the fastest
+  category by median decode rate and the peak aggregate throughput observed
+  during the concurrency sweep.
+- Headline metrics include miniature charts of the underlying measurements
+  when space allows. Shorter captions leave more room for the plots.
+- Charts resize with the report, including when a desktop window narrows to
+  phone width. Full results tables remain horizontally scrollable.
+
 ## 1.0.0
 
 ### Changed

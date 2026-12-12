@@ -41,6 +41,9 @@ def test_only_plain_release_tags_parse(tag, expected):
 
 @pytest.mark.parametrize("latest,current,newer", [
     ("0.5.0", "0.4.0", True), ("v0.4.1", "0.4.0", True),
+    ("v26.12.1.1", "1.0.0", True),
+    ("v26.12.1.1", "26.12.1.0", True),
+    ("v26.12.1.1", "26.12.1.2", False),
     ("0.10.0", "0.9.0", True),        # not a string sort
     ("0.4", "0.4.0", False),          # padded: 0.4 == 0.4.0
     ("0.4.0", "0.4.0", False), ("0.4.0", "0.5.0", False),
@@ -56,22 +59,22 @@ def test_is_newer(latest, current, newer):
 # --------------------------------------------------------------------------- #
 def test_a_fresh_cache_is_used_without_any_network(enabled, monkeypatch):
     enabled.parent.mkdir(parents=True)
-    enabled.write_text(json.dumps({"checked_at": time.time(), "latest": "9.9.9"}))
+    enabled.write_text(json.dumps({"checked_at": time.time(), "latest": "99.0.0"}))
     monkeypatch.setattr(up, "_fetch_latest", _never_called)
     up.start()
     up.settle(timeout=5)
-    assert "9.9.9" in (up.notice() or "")
+    assert "99.0.0" in (up.notice() or "")
 
 
 def test_a_stale_cache_is_refetched(enabled, monkeypatch):
     enabled.parent.mkdir(parents=True)
     enabled.write_text(json.dumps({"checked_at": time.time() - up.CACHE_TTL_S - 1,
                                    "latest": "0.0.1"}))
-    monkeypatch.setattr(up, "_fetch_latest", lambda: "9.9.9")
+    monkeypatch.setattr(up, "_fetch_latest", lambda: "99.0.0")
     up.start()
     up.settle(timeout=5)
-    assert "9.9.9" in (up.notice() or "")
-    assert json.loads(enabled.read_text())["latest"] == "9.9.9"
+    assert "99.0.0" in (up.notice() or "")
+    assert json.loads(enabled.read_text())["latest"] == "99.0.0"
 
 
 def test_a_repo_with_no_release_tags_is_cached_too(enabled, monkeypatch):
@@ -92,10 +95,10 @@ def test_a_repo_with_no_release_tags_is_cached_too(enabled, monkeypatch):
 def test_a_corrupt_cache_is_just_rechecked(enabled, monkeypatch):
     enabled.parent.mkdir(parents=True)
     enabled.write_text("{not json at all")
-    monkeypatch.setattr(up, "_fetch_latest", lambda: "9.9.9")
+    monkeypatch.setattr(up, "_fetch_latest", lambda: "99.0.0")
     up.start()
     up.settle(timeout=5)
-    assert "9.9.9" in (up.notice() or "")
+    assert "99.0.0" in (up.notice() or "")
 
 
 # --------------------------------------------------------------------------- #
@@ -121,10 +124,10 @@ def test_an_unwritable_cache_does_not_break_the_check(enabled, monkeypatch):
     """A read-only home is not this feature's business to complain about."""
     enabled.parent.parent.mkdir(parents=True, exist_ok=True)
     enabled.parent.write_text("a file where the home directory should be")
-    monkeypatch.setattr(up, "_fetch_latest", lambda: "9.9.9")
+    monkeypatch.setattr(up, "_fetch_latest", lambda: "99.0.0")
     up.start()
     up.settle(timeout=5)
-    assert "9.9.9" in (up.notice() or "")      # still reported, just not cached
+    assert "99.0.0" in (up.notice() or "")      # still reported, just not cached
 
 
 # --------------------------------------------------------------------------- #
@@ -154,7 +157,7 @@ def test_the_check_is_settled_before_the_first_measured_request(server, tmp_path
         in_flight.append(1)
         time.sleep(0.2)
         in_flight.pop()
-        return "9.9.9"
+        return "99.0.0"
 
     real = cli.prefill_sweep
 

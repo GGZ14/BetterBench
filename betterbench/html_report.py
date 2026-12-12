@@ -86,20 +86,21 @@ def _hardware(env) -> str:
     return '<dl class="hardware" aria-label="Benchmark host hardware">' + "".join(items) + "</dl>"
 
 
-def _header(results, cfg, env) -> str:
+def _header(results, cfg, env, data=None) -> str:
     sampling = "greedy" if cfg.get("greedy") else f"temp {cfg.get('temperature')}"
     cache = "cold prefix cache (nonce)" if cfg.get("unique_nonce") else "warm prefix cache"
     chips = [
         _chip(f'<code>{_esc(env.get("endpoint", "?"))}</code>'),
         _chip(f'corpus v{_esc(results.get("corpus_version", "?"))}'),
-        _chip(_esc(sampling)),
         _chip(_esc(cache)),
     ]
+    if cfg.get("greedy") or cfg.get("temperature") is not None:
+        chips.insert(2, _chip(_esc(sampling)))
     hits = cache_hits(results)
     if hits:
         chips.append(_chip(f"\u26a0\ufe0f {hits} from server prefix cache \u2014 not cold",
                            "var(--s2)"))
-    if results.get("single_stream"):
+    if results.get("single_stream") and cfg.get("runs_per_category") is not None:
         chips.insert(2, _chip(f'{_esc(cfg.get("runs_per_category"))} passes/cat'))
     phases = phases_present(results)
     if len(phases) < len(PHASE_SECTIONS):
@@ -112,53 +113,96 @@ def _header(results, cfg, env) -> str:
     timestamp = _pretty_ts(env.get("timestamp"))
     date = f'<span class="date">{timestamp}</span>' if timestamp else ""
     return f"""  <header>
-    <div class="mast">
       <div class="identity">
         <div class="brand">
-          <svg viewBox="0 0 30 24" aria-hidden="true"><path d="M0 21V13H5V21ZM8 21V7H13V21ZM16 21V2H21V21ZM24 21V10H29V21Z"/></svg>
+          <svg viewBox="0 0 32 24" aria-hidden="true"><path d="M0 21 4 11H10L6 21ZM9 21 15 6H21L15 21ZM18 21 26 1H32L24 21Z"/></svg>
           BetterBench <small>v{_esc(results.get("betterbench_version") or __version__)}</small>
         </div>
         <div class="origin"><span>Benchmark host · {_esc(env.get("host") or "Unknown")}</span>{date}</div>
+        <button hidden id="theme" type="button" aria-label="Switch to light mode">
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
+            <path class="moon" d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/>
+          </svg>
+        </button>
       </div>
       <h1>{_esc(env.get("model", "Benchmark run"))}</h1>
       {_hardware(env)}
-    </div>
     <div class="runbar">{"".join(chips)}</div>
+    {_finding(data) if data else ""}
   </header>"""
 
 
-def _tile(label, value, unit, sub):
-    u = f" <small>{_esc(unit)}</small>" if unit else ""
-    return f"""      <div class="tile">
+def _finding(data) -> str:
+    """Describe measured medians and aggregate throughput, including partial runs."""
+    rates = [(v, label) for v, label in zip(data["decode"], data["cats"]) if v is not None]
+    sentences = []
+    if len(rates) > 1:
+        high, label = max(rates)
+        if sum(v == high for v, _ in rates) == 1:
+            sentences.append(f"<strong>{_esc(label.capitalize())}</strong> had the fastest "
+                             f"median decode rate at <strong>{_fmt(high)} tok/s</strong>.")
+    conc = data["conc"]
+    levels = [(v, level) for v, level in zip(conc["agg"], conc["levels"]) if v is not None]
+    if len(levels) > 1:
+        peak, level = max(levels)
+        requests = "request" if level == 1 else "requests"
+        sentences.append(f"Total throughput peaked at <strong>{_fmt(peak)} tok/s</strong> "
+                         f"with <strong>{_esc(level)}</strong> concurrent {requests}.")
+    return f'<p class="finding">{" ".join(sentences)}</p>' if sentences else ""
+
+
+def _profile(labels, values, unit):
+    """A zero-based miniature of the measurements behind one headline."""
+    if not 2 <= len(values) <= 16 or None in values or max(values) <= 0 or min(values) < 0:
+        return ""
+    title = ", ".join(f"{label}: {_fmt(v)} {unit}" for label, v in zip(labels, values))
+    step = 48 / len(values)
+    bars = []
+    for i, value in enumerate(values):
+        height = value / max(values) * 24
+        bars.append(f'<rect x="{i * step:.2f}" y="{24-height:.2f}" width="{step * .7:.2f}" '
+                    f'height="{height:.2f}" rx="1" opacity="{.45 + height / 44:.2f}"/>')
+    return (f'<svg class="profile" role="img" viewBox="0 0 48 24">'
+            f'<title>{_esc(title)}</title>{"".join(bars)}</svg>')
+
+
+def _tile(label, value, unit, sub, labels, values):
+    cls = "tile latency" if unit == "ms" else "tile"
+    return f"""      <div class="{cls}">
         <span class="label">{_esc(label)}</span>
-        <span class="val">{value}{u}</span>
-        <span class="sub">{sub}</span>
+        <div class="reading">
+          <span class="val">{value} <small>{unit}</small></span>
+          {_profile(labels, values, unit)}
+        </div>
+        <span class="sub">{_esc(sub)}</span>
       </div>"""
 
 
-def _tiles(comb, conc, pre, cfg, batched=False) -> str:
+def _tiles(comb, conc, data) -> str:
     t = []
     if comb:
-        t.append(_tile("Combined decode", _fmt(comb["decode"]), "t/s",
-                       "weighted across categories"))
-        if batched:
+        cats = data["cats"]
+        t.append(_tile("Combined decode", _fmt(comb["decode"]), "tok/s",
+                       "Weighted across categories", cats, data["decode"]))
+        if data["batched"]:
             t.append(_tile("Combined update p99", _fmt(comb["update_p99"]), "ms",
-                           "gap between stream updates"))
+                           "Gap between stream updates", cats, data["updP99"]))
         else:
-            t.append(_tile("Combined ITL 1% low", _fmt(comb["itl_low1"]), "t/s",
-                           "slowest 1% of tokens"))
+            t.append(_tile("Combined ITL 1% low", _fmt(comb["itl_low1"]), "tok/s",
+                           "Slowest 1% of tokens", cats, data["itlLow"]))
         t.append(_tile("Combined TTFT p50", _fmt(comb["ttft_p50"], 0), "ms",
-                       "single-stream, batch = 1"))
+                       "First token, single stream", cats, data["ttft50"]))
     if conc:
         top = conc[-1]
-        t.append(_tile(f"Aggregate @ {top['level']} concurrent",
-                       _fmt(top["aggregate_tps"]), "t/s",
-                       f"{top['ok']}/{top['requests']} ok"))
-    live = [p for p in pre if not p["skipped"]]
-    if live:
-        deep = live[-1]
-        t.append(_tile(f"Prefill @ {int(deep['target_depth']):,} tok",
-                       _fmt(deep["pp_med"], 0), "t/s", "median prompt processing"))
+        t.append(_tile(f"Total at {top['level']} concurrent", _fmt(top["aggregate_tps"]), "tok/s",
+                       f"{top['ok']} of {top['requests']} requests succeeded",
+                       [f"Concurrency {n}" for n in data["conc"]["levels"]], data["conc"]["agg"]))
+    pre = data["pre"]
+    if pre["depths"]:
+        t.append(_tile(f"Prefill at {pre['depths'][-1]:,} tokens", _fmt(pre["med"][-1], 0),
+                       "tok/s", "Median prompt processing",
+                       [f"{d:,} tokens" for d in pre["depths"]], pre["med"]))
     if not t:
         return ""
     return f'  <section class="tiles">\n{chr(10).join(t)}\n  </section>'
@@ -421,26 +465,16 @@ def render_sections(results: dict) -> dict:
 
     figs = []
     if rows:
-        passes_n = rows[0]["runs"] if rows else 0
         figs.append(_figure(
             "cb-decode", "Decode throughput by category",
-            f"Median per-pass decode t/s at batch = 1, {passes_n} passes per category, "
-            "fastest first. The strip under each bar places every pass, slowest to "
-            "fastest. The dashed line is the weighted combined score.",
-            legend=[("median", "var(--s1)"), ("each pass, min → max", "", "range")],
-            note="Hover a row for its IQR and coefficient of variation — a wide strip or a "
-                 "high CV means the category's passes disagree, so read small differences "
-                 "there with care."))
+            "Median single-stream token rate. The dashed line marks the weighted score.",
+            legend=[("Median", "var(--s1)"), ("Individual passes", "", "range")]))
         if batched:
             figs.append(_figure(
                 "cb-itl", "Stream-update gap by category",
-                "This server packs several tokens into one stream update, so there is no "
-                "per-token latency to plot. These are the measured wall-clock gaps between "
-                "updates: p50 is the typical rhythm, p99 the stutter. Lower is better.",
-                legend=[("update p50", "var(--s1)"), ("update p99", "var(--s2)")],
-                note="Hover a row for the tokens landing per update. p99 is an upper bound "
-                     "on any pause a reader feels; it is not comparable across servers that "
-                     "pack different numbers of tokens into an update."))
+                "Time between batches of tokens. Lower values mean shorter pauses. "
+                "Batch sizes can vary across servers.",
+                legend=[("Median gap", "var(--s1)"), ("99th percentile", "var(--s2)")]))
         else:
             figs.append(_figure(
                 "cb-itl", "Inter-token latency range by category",
@@ -451,17 +485,13 @@ def render_sections(results: dict) -> dict:
     if conc and len(data["conc"]["levels"]) > 1:
         figs.append(_figure(
             "cb-conc", "Aggregate throughput under concurrency",
-            "Total tokens/sec across all in-flight requests as load rises — where this "
-            "flattens is the throughput knee. The lower line is what each request gets; "
-            "its band spans the slowest to the fastest request.",
-            legend=[("aggregate", "var(--s1)", "line"), ("per-request median", "var(--s2)", "line"),
-                    ("slowest → fastest request", "var(--s2-wash)")]))
+            "Total token rate and median rate per request as simultaneous requests increase.",
+            legend=[("Total", "var(--s1)", "line"), ("Per request", "var(--s2)", "line"),
+                    ("Request range", "var(--s2-wash)")]))
         figs.append(_figure(
-            "cb-ttft", "Time-to-first-token under concurrency",
-            "Queueing shows up here first: p50 is the typical wait, p99 the tail.",
-            legend=[("TTFT p50", "var(--s1)", "line"), ("TTFT p99", "var(--s2)", "line")],
-            note="With a modest request count per level, p99 rests on very few "
-                 "observations — treat a spike as a prompt to re-run, not a conclusion."))
+            "cb-ttft", "Time to first token under concurrency",
+            "Typical and long waits for the first token. With few requests, p99 can reflect a single delay.",
+            legend=[("Median", "var(--s1)", "line"), ("99th percentile", "var(--s2)", "line")]))
     if len(live_pre) > 1:
         note = ""
         if skipped:
@@ -470,8 +500,7 @@ def render_sections(results: dict) -> dict:
                     + " — deeper than the model's context window.")
         figs.append(_figure(
             "cb-prefill", "Prompt processing throughput by depth",
-            "Median prefill t/s (prompt tokens ÷ TTFT) at increasing input depth, cold "
-            "prefix cache. The band spans the 1% low to the 99% high.",
+            "Prompt tokens divided by time to first token at each input length.",
             legend=[("median", "var(--s1)", "line"), ("1% low → 99% high", "var(--s1-band)")],
             note=note, wide=True))
     figures = ""
@@ -480,8 +509,8 @@ def render_sections(results: dict) -> dict:
 
     return {
         "title": _esc(f'BetterBench — {env.get("model", "run")}'),
-        "header": _header(results, cfg, env),
-        "tiles": _tiles(comb, conc, pre, cfg, batched),
+        "header": _header(results, cfg, env, data),
+        "tiles": _tiles(comb, conc, data),
         "figures": figures,
         "tables": _tables(rows, conc, pre, env, batched, rrows, passes),
         "footer": _footer(results, env, cfg),
@@ -549,131 +578,110 @@ _PAGE_HEAD = r"""<!doctype html>
 """
 
 PAGE_CSS = r"""  :root {
-    color-scheme: light;
-    --page:#f1f5fa; --surface:#ffffff; --surface-2:#eaf0f7;
-    --ink:#101f38; --ink-2:#425674; --muted:#60728b;
-    --grid:#e2e9f2; --axis:#c6d2e2; --border:rgba(11,11,11,0.09);
-    --hover:rgba(11,11,11,0.035);
-    --s1:#1664cf; --s2:#eb6834;
-    --s1-mid:#86b6ef; --s1-soft:rgba(42,120,214,0.13);
-    --s1-band:rgba(42,120,214,0.16); --s1-wash:rgba(42,120,214,0.16);
-    --s2-wash:rgba(235,104,52,0.12);
-    --dot:#3d3c39;
-    --tip-bg:#ffffff;
-    --shadow:0 1px 2px rgba(11,11,11,.04), 0 4px 18px rgba(11,11,11,.035);
-    --display:"SF Pro Display","Segoe UI",system-ui,sans-serif;
-    --sans:system-ui,-apple-system,"Segoe UI",sans-serif;
-    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+    color-scheme:light;
+    --page:#f6f7f9; --surface:#fff; --surface-2:#fff;
+    --ink:#16171c; --ink-2:#454957; --muted:#626775;
+    --grid:#ebecf0; --axis:#c6c9d2; --border:#dadde4; --hover:#13152708;
+    --s1:#d73250; --s2:#087da9; --dot:#545869; --tip-bg:#fff;
+    --s1-mid:color-mix(in srgb,var(--s1) 70%,var(--surface));
+    --s1-band:color-mix(in srgb,var(--s1) 17%,transparent);
+    --s2-wash:color-mix(in srgb,var(--s2) 15%,transparent);
+    --display:"Avenir Next","Segoe UI",system-ui,sans-serif;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+    --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+    --shadow:0 2px 4px #00000009;
   }
-  @media (prefers-color-scheme: dark) {
+  @media screen {
     :root:not([data-theme="light"]) {
-      color-scheme: dark; --muted:#a4b6ce;
-      --page:#0b1525; --surface:#142339; --surface-2:#1b304a;
-      --ink:#ffffff; --ink-2:#c6d2e2;
-      --grid:#243751; --axis:#3c526e; --border:rgba(255,255,255,0.09);
-      --hover:rgba(255,255,255,0.04);
-      --s1:#66acff; --s2:#d95926;
-      --s1-mid:#2c6fc2; --s1-soft:rgba(57,135,229,0.16);
-      --s1-band:rgba(57,135,229,0.20); --s1-wash:rgba(57,135,229,0.22);
-      --s2-wash:rgba(217,89,38,0.13);
-      --dot:#d8d7cf;
-      --tip-bg:#1c3049;
-      --shadow:0 1px 2px rgba(0,0,0,.3), 0 6px 22px rgba(0,0,0,.25);
+      color-scheme:dark;
+      --page:#101115; --surface:#141519; --surface-2:#212329;
+      --ink:#f6f6f8; --ink-2:#c5c7d0; --muted:#9b9fab;
+      --grid:#292b32; --axis:#454852; --border:#31333b; --hover:#ffffff09;
+      --s1:#ff586c; --s2:#3dbbea; --dot:#c9ccd5; --tip-bg:#24262d;
     }
   }
-  :root[data-theme="dark"] {
-    color-scheme: dark; --muted:#a4b6ce;
-    --page:#0b1525; --surface:#142339; --surface-2:#1b304a;
-    --ink:#ffffff; --ink-2:#c6d2e2;
-    --grid:#243751; --axis:#3c526e; --border:rgba(255,255,255,0.09);
-    --hover:rgba(255,255,255,0.04);
-    --s1:#66acff; --s2:#d95926;
-    --s1-mid:#2c6fc2; --s1-soft:rgba(57,135,229,0.16);
-    --s1-band:rgba(57,135,229,0.20); --s1-wash:rgba(57,135,229,0.22);
-    --s2-wash:rgba(217,89,38,0.13);
-    --dot:#d8d7cf;
-    --tip-bg:#1c3049;
-    --shadow:0 1px 2px rgba(0,0,0,.3), 0 6px 22px rgba(0,0,0,.25);
-  }
-
   * { box-sizing:border-box; }
-  body { background:var(--page); color:var(--ink); font-family:var(--sans);
-         line-height:1.55; margin:0; padding:32px 20px 72px;
-         -webkit-font-smoothing:antialiased; }
-  .wrap { max-width:1180px; margin:0 auto; display:flex; flex-direction:column; gap:18px; }
-
-  header { border-radius:16px; overflow:hidden; background:var(--surface);
-           box-shadow:var(--shadow); overflow-wrap:anywhere; }
-  .mast { background:linear-gradient(112deg,#101f38,#163658); color:#fff;
-          padding:22px 28px 24px; }
-  .identity, .brand { display:flex; align-items:center; gap:10px; }
-  .identity { justify-content:space-between; flex-wrap:wrap; color:#c1d1e5;
-              font:12px/1.5 var(--mono); }
-  .origin { display:flex; flex-wrap:wrap; gap:3px 18px; }
-  .brand { color:white; font:700 18px/1.2 var(--sans); letter-spacing:-.035em; }
-  .brand small { font:12px var(--mono); color:#b3c7e1; letter-spacing:0; }
-  .brand svg { width:29px; height:24px; fill:#6ee2e1; }
-  h1 { font:700 clamp(26px,3.5vw,42px)/1.13 var(--display); margin:22px 0;
-       letter-spacing:-.04em; text-wrap:balance; }
-  .hardware { display:grid; grid-template-columns:1.25fr 1fr .65fr;
-              margin:0; border-top:1px solid #ffffff30; padding-top:18px; }
-  .hardware > div { padding-right:20px; }
-  .hardware > div + div { border-left:1px solid #ffffff30; padding-left:24px; }
-  .hardware dt { display:flex; align-items:center; gap:8px; color:#91e9e6;
-                 font:600 12px var(--mono); letter-spacing:.1em; text-transform:uppercase; }
-  .hardware svg { width:21px; height:21px; stroke:currentColor; fill:none;
+  body { background:var(--page); color:var(--ink); font:14px/1.5 var(--sans);
+         margin:0; padding:22px 3vw 56px; -webkit-font-smoothing:antialiased; }
+  .wrap { max-width:1320px; margin:auto; display:flex; flex-direction:column; gap:14px; }
+  header { overflow-wrap:anywhere; }
+  .identity, .brand, .origin, .runbar, .hardware, .hardware > div, .hardware dt {
+    display:flex; align-items:center; flex-wrap:wrap; }
+  .identity { gap:10px; padding-bottom:14px; border-bottom:1px solid var(--border); }
+  .brand { gap:8px; font:700 18px/1.2 var(--display); letter-spacing:-.03em; }
+  .brand svg { width:29px; height:23px; fill:var(--s1); }
+  .brand small, .origin { font:12px/1.5 var(--mono); color:var(--muted); letter-spacing:0; }
+  .origin { margin-left:auto; gap:4px 20px; }
+  #theme { color:var(--ink-2); border:1px solid var(--border); border-radius:8px;
+           background:var(--surface); padding:6px; cursor:pointer; margin-left:6px; }
+  #theme:hover { background:var(--surface-2); color:var(--ink); }
+  #theme:focus-visible { outline:2px solid var(--s2); outline-offset:3px; }
+  #theme svg { display:block; width:17px; height:17px; fill:none; stroke:currentColor;
+               stroke-width:1.7; stroke-linecap:round; }
+  [data-theme="light"] #theme .sun, #theme .moon { display:none; }
+  [data-theme="light"] #theme .moon { display:block; }
+  h1 { font:700 clamp(26px,3vw,38px)/1.17 var(--sans); letter-spacing:-.03em;
+       margin:19px 0 10px; text-wrap:balance; }
+  .hardware { margin:0; gap:7px 0; font-size:14px; }
+  .hardware > div { gap:6px; margin-right:18px; }
+  .hardware > div + div { padding-left:18px; border-left:1px solid var(--axis); }
+  .hardware dt { gap:7px; font-size:12px; color:var(--muted); font-weight:500; }
+  .hardware svg { width:18px; height:18px; stroke:var(--ink-2); fill:none;
                   stroke-width:1.6; stroke-linejoin:round; stroke-linecap:round; }
-  .hardware dd { margin:7px 0 0; font-size:16px; font-weight:600; line-height:1.4; }
-  .missing { color:#c1d1e5; font-weight:400; font-size:14px; }
-  .runbar { display:flex; flex-wrap:wrap; gap:6px 0; padding:14px 12px;
-            border:1px solid var(--border); border-top:none; border-radius:0 0 16px 16px; }
-  .chip { font:12px/1.5 var(--mono); color:var(--ink-2); padding:0 15px;
-          display:inline-flex; align-items:center; gap:7px; max-width:100%; }
-  .chip + .chip { border-left:1px solid var(--axis); }
-  .chip code { font:inherit; }
-  .swatch { width:8px; height:8px; border-radius:50%; flex:none; }
-  @media (max-width:740px) {
-    .mast { padding:18px; }
-    .identity { font-size:11px; }
-    .origin { flex-direction:column; }
-    .hardware { grid-template-columns:1fr; gap:13px; }
-    .hardware > div, .hardware > div + div { padding:0; border:0; display:grid;
-                                            grid-template-columns:94px 1fr; align-items:center; }
-    .hardware dd { margin:0; font-size:14px; }
-    .runbar { padding:12px 4px; }
+  .hardware dd { margin:0; font-weight:550; }
+  .missing { color:var(--muted); font-weight:400; }
+  .runbar { gap:5px 16px; margin-top:10px; }
+  .chip { font-size:12px; color:var(--muted); display:inline-flex; align-items:center;
+          gap:6px; max-width:100%; }
+  .chip code { font:11.5px var(--mono); }
+  .swatch { width:9px; height:9px; border-radius:2px; flex:none; }
+  .finding { margin:15px 0 2px; font-size:15px; line-height:1.55; color:var(--ink-2);
+             text-wrap:pretty; }
+  .finding strong { color:var(--ink); font-weight:600; }
+  @media (max-width:800px) {
+    .origin { order:3; width:100%; font-size:11px; }
+    #theme { margin-left:auto; }
+    .hardware { display:grid; }
+    .hardware > div, .hardware > div + div { display:grid; grid-template-columns:84px 1fr;
+                                             border:0; padding:0; margin:0; }
+    .runbar { gap:4px 12px; }
+    .finding { font-size:14px; }
   }
   .thin { color:var(--muted); cursor:help; font-weight:400; padding-left:1px; }
-  .tiles { display:flex; flex-wrap:wrap; gap:13px; }
-  .tile { flex:1 1 195px; min-width:0; overflow-wrap:anywhere; background:var(--surface); border:1px solid var(--border); border-radius:10px;
-          padding:17px 16px; display:flex; flex-direction:column; gap:4px;
-          box-shadow:var(--shadow); }
-  .tile .label { font-size:11px; font-weight:650; letter-spacing:.045em;
-                 text-transform:uppercase; color:var(--muted); }
-  .tile .val { font:700 32px var(--display); letter-spacing:-.025em; line-height:1.15; }
-  .tile:first-child .val { color:var(--s1); }
-  .tile .val small { font-size:14px; font-weight:400; color:var(--ink-2); letter-spacing:0; }
-  .tile .sub { font-size:12px; color:var(--muted); }
-
-  .charts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+  .tiles { display:flex; flex-wrap:wrap; gap:12px; }
+  .tile { container-type:inline-size; flex:1 1 185px; min-width:0; overflow-wrap:anywhere;
+          background:linear-gradient(160deg,var(--surface-2),color-mix(in srgb,var(--surface-2) 52%,var(--surface)));
+          border:1px solid var(--border); border-radius:10px; padding:15px 16px;
+          display:flex; flex-direction:column; gap:4px; box-shadow:var(--shadow); }
+  .tile .label { color:var(--ink-2); font-size:13px; font-weight:500; }
+  .reading { display:flex; align-items:center; flex-wrap:wrap; gap:4px; justify-content:space-between; }
+  .tile .val { font:600 clamp(28px,2.65vw,36px)/1.2 var(--display); letter-spacing:-.03em;
+               font-variant-numeric:tabular-nums; }
+  .tile .val small { font:400 13px var(--sans); color:var(--muted); letter-spacing:0; }
+  .tile .sub { font-size:12.5px; color:var(--muted); }
+  .profile { width:46px; height:24px; fill:var(--s1); }
+  .tile.latency .profile { fill:var(--s2); }
+  @container (max-width:186px) { .profile { display:none; } }
+  .charts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
   .charts > figure.wide,
   .charts > figure:last-child:nth-child(odd) { grid-column:1 / -1; }
   @supports (grid-template-rows: subgrid) {
     .charts { row-gap:0; }
-    .charts > figure { display:grid; grid-template-rows:subgrid; grid-row:span 4;
-                       gap:0; margin-bottom:16px; }
+    .charts > figure { display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:subgrid; grid-row:span 4;
+                       gap:0; margin-bottom:14px; }
     .charts > figure > .chartbox { margin-top:0; align-self:start; }
     .charts > figure > .note { align-self:end; }
   }
   @media (max-width: 880px) { .charts { grid-template-columns:minmax(0,1fr); } }
   figure { margin:0; background:var(--surface); border:1px solid var(--border);
-           border-radius:12px; padding:20px 20px 16px; box-shadow:var(--shadow);
+           border-radius:10px; padding:17px 18px 13px; box-shadow:var(--shadow);
            display:flex; flex-direction:column; gap:2px; min-width:0; }
   figcaption { display:flex; flex-direction:column; gap:4px; margin-bottom:10px; }
-  figcaption .t { font:650 18px/1.3 var(--display); letter-spacing:-.012em; }
+  figcaption .t { font:600 17px/1.3 var(--display); letter-spacing:-.012em; }
   figcaption .d { font-size:13px; color:var(--ink-2); max-width:76ch; line-height:1.5; }
-  .legend { display:flex; gap:6px 18px; flex-wrap:wrap; margin:0 0 12px; align-content:flex-start; }
+  .legend { display:flex; gap:6px 18px; flex-wrap:wrap; margin:0 0 5px; align-content:flex-start; }
   .legend:empty { margin:0; }
-  .legend > span { font-family:var(--mono); font-size:11.5px; color:var(--ink-2);
+  .legend > span { font-size:12px; color:var(--ink-2);
                    display:inline-flex; align-items:center; gap:7px; }
   .key-line { width:14px; height:2px; border-radius:1px; flex:none; }
   .key-tick { width:2px; height:11px; border-radius:1px; flex:none; }
@@ -690,7 +698,7 @@ PAGE_CSS = r"""  :root {
   .axtitle { font-size:10px; fill:var(--muted); letter-spacing:.08em; }
   .lab { font-family:var(--sans); font-size:13px; fill:var(--ink-2); }
   .val { font-size:12px; fill:var(--ink); font-variant-numeric:tabular-nums; }
-  .val.dim { fill:var(--muted); }
+  .val.dim { fill:var(--ink-2); }
   .endlab { font-size:11.5px; fill:var(--ink); font-weight:600;
             font-variant-numeric:tabular-nums; }
   .endname { font-size:10.5px; fill:var(--muted); }
@@ -755,12 +763,20 @@ PAGE_CSS = r"""  :root {
     .tiles { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
     .tile { padding:13px; }
     .tile .val { font-size:25px; }
+    .profile { display:none; }
     .tile:last-child:nth-child(odd) { grid-column:1 / -1; }
   }
   @media (max-width: 520px) {
     body { padding:24px 16px 56px; }
     figure { padding:16px 14px 14px; }
     details { padding:0 14px; }
+  }
+  @media print {
+    #theme { display:none; }
+    figure, .tiles, tr { break-inside:avoid; }
+    body { padding:0; background:white; }
+    .charts { display:block; }
+    figure { display:block; margin-bottom:12px; }
   }
   @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
 """
@@ -782,6 +798,16 @@ __FOOTER__
 CHART_JS = r""""use strict";
 const D = __DATA__;
 const NS = "http://www.w3.org/2000/svg";
+const theme = document.getElementById("theme");
+if (theme) {
+  theme.hidden = false;
+  theme.onclick = () => {
+    const root = document.documentElement;
+    const light = root.dataset.theme !== "light";
+    root.dataset.theme = light ? "light" : "dark";
+    theme.setAttribute("aria-label", light ? "Switch to dark mode" : "Switch to light mode");
+  };
+}
 const el = (n, a, txt) => { const e = document.createElementNS(NS, n);
   for (const k in a) e.setAttribute(k, a[k]);
   if (txt !== undefined) e.textContent = txt; return e; };
@@ -896,15 +922,15 @@ function rows(b, W, o) {
   const R = o.rows, n = R.length;
   const L = Math.max(1, ...R.map(r => r.bars ? r.bars.length : 1));
   const strip = R.some(r => r.passes && r.passes.length);
-  const BH = L > 1 ? 9 : 12, LG = 3, PADY = 8, SH = strip ? 11 : 0;
+  const BH = L > 1 ? 9 : 12, LG = 4, PADY = 6, SH = strip ? 11 : 0;
   const RH = Math.max(o.rowH || 0, PADY * 2 + L * BH + (L - 1) * LG + SH);
-  const labW = Math.ceil(Math.min(W * 0.32, Math.max(...R.map(r => textW(r.label, FONT.lab)))) + 16);
+  const labW = Math.ceil(Math.min(W * 0.4, Math.max(...R.map(r => textW(r.label, FONT.lab)))) + 16);
   const valW = Math.ceil(Math.max(textW(o.unit || "", FONT.tick),
                                   ...R.flatMap(r => r.vals.map(v => textW(v, FONT.val))))) + 20;
-  const M = { t: 26, r: valW, b: 26, l: labW };
+  const M = { t: 22, r: valW, b: 22, l: labW };
   const iw = Math.max(40, W - M.l - M.r), plotB = M.t + n * RH;
   const H = plotB + M.b;
-  const sc = scale(0, o.max, iw < 280 ? 3 : 5), tf = tickFmt(sc);
+  const sc = scale(0, o.max, iw < 280 ? 3 : 6), tf = tickFmt(sc);
   const X = v => M.l + (iw * (v - sc.min)) / (sc.max - sc.min);
   const svg = el("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img",
                           "aria-label": o.aria });
@@ -1016,10 +1042,10 @@ function lines(b, W, o) {
   }
   const defs = el("defs", {}); svg.appendChild(defs);
   S.forEach((s, k) => {
-    if (s.wash && !bandOk && s.v.every(has)) {
+    if (s.wash && s.v.every(has)) {
       const gid = `g-${o.id}-${k}`;
       const g = el("linearGradient", { id: gid, x1: 0, y1: 0, x2: 0, y2: 1 });
-      g.appendChild(el("stop", { offset: 0, "stop-color": s.color, "stop-opacity": 0.2 }));
+      g.appendChild(el("stop", { offset: 0, "stop-color": s.color, "stop-opacity": 0.12 }));
       g.appendChild(el("stop", { offset: 1, "stop-color": s.color, "stop-opacity": 0 }));
       defs.appendChild(g);
       svg.appendChild(el("path", { d: pathOf(s.v) + ` L${X(n - 1)} ${Y(sc.min)} L${X(0)} ${Y(sc.min)} Z`,
@@ -1077,16 +1103,16 @@ if (D.cats.length) {
     (has(D.decode[b]) ? D.decode[b] : -1) - (has(D.decode[a]) ? D.decode[a] : -1));
   const P = D.decodePasses || [];
   /* one row height for both category charts, so a category sits level across the pair */
-  const ROWH = 40;
+  const ROWH = 35;
   mount("cb-decode", (b, W) => rows(b, W, {
     aria: "Median decode throughput per category, with every pass marked beneath each bar.",
-    unit: "t/s", max: maxOf([D.decode, P.flat(), [D.combined]]), rowH: ROWH,
+    unit: "tok/s", max: maxOf([D.decode, P.flat(), [D.combined]]), rowH: ROWH,
     ref: D.combined, refLabel: "combined " + fmt(D.combined, 1),
     rows: ORDER.map(i => ({
       label: D.cats[i], bars: [{ v: D.decode[i], color: "var(--s1)" }], passes: P[i] || [],
       vals: [fmt(D.decode[i], 1)], anchor: D.decode[i],
       tip: `<div class="th">${esc(D.cats[i])}</div>` +
-        row(null, "decode median", fmt(D.decode[i], 1) + " t/s") +
+        row(null, "decode median", fmt(D.decode[i], 1) + " tok/s") +
         row(null, "slowest – fastest", rangeTxt(P[i], 1)) + sep +
         row(null, "±IQR", fmt(D.decodeIqr[i], 1)) +
         row(null, "CV", fmt(D.cv[i], 1) + "%") +
@@ -1112,16 +1138,16 @@ if (D.cats.length) {
   } else {
     mount("cb-itl", (b, W) => rows(b, W, {
       aria: "Inter-token latency range per category, 1% low to 99% high.",
-      unit: "t/s", max: maxOf([D.itlHigh]), rowH: ROWH,
+      unit: "tok/s", max: maxOf([D.itlHigh]), rowH: ROWH,
       rows: ORDER.map(i => ({
         label: D.cats[i], range: { lo: D.itlLow[i], md: D.itlMed[i], hi: D.itlHigh[i] },
         vals: [fmt(D.itlMed[i], 1)], anchor: D.itlHigh[i],
         tip: `<div class="th">${esc(D.cats[i])}</div>` +
-          row(null, "99% high", fmt(D.itlHigh[i], 1) + " t/s") +
-          row(null, "median", fmt(D.itlMed[i], 1) + " t/s") +
-          row(null, "1% low", fmt(D.itlLow[i], 1) + " t/s") + sep +
+          row(null, "99% high", fmt(D.itlHigh[i], 1) + " tok/s") +
+          row(null, "median", fmt(D.itlMed[i], 1) + " tok/s") +
+          row(null, "1% low", fmt(D.itlLow[i], 1) + " tok/s") + sep +
           row(null, "spread", has(D.itlHigh[i]) && has(D.itlLow[i])
-            ? fmt(D.itlHigh[i] - D.itlLow[i], 1) + " t/s" : "—") }))
+            ? fmt(D.itlHigh[i] - D.itlLow[i], 1) + " tok/s" : "—") }))
     }));
   }
 }
@@ -1131,13 +1157,13 @@ if (D.conc.levels.length > 1) {
   const lo = CP.map(p => p.length ? p[0] : null), hi = CP.map(p => p.length ? p[p.length - 1] : null);
   mount("cb-conc", (b, W) => lines(b, W, {
     id: "conc", aria: "Aggregate and per-request throughput as concurrency rises.",
-    x: C.levels.map(String), xTitle: "CONCURRENT REQUESTS", yTitle: "DECODE T/S",
+    x: C.levels.map(String), xTitle: "CONCURRENT REQUESTS", yTitle: "DECODE TOK/S",
     series: [{ name: "aggregate", v: C.agg, color: "var(--s1)", wash: true },
              { name: "per request", v: C.per, color: "var(--s2)" }],
     band: { lo: lo, hi: hi, fill: "var(--s2-wash)" },
     endFmt: v => fmt(v, 1), tipHead: head,
-    tipBody: i => row("var(--s1)", "aggregate", fmt(C.agg[i], 1) + " t/s") + sep +
-                  row("var(--s2)", "per-req median", fmt(C.per[i], 1) + " t/s") +
+    tipBody: i => row("var(--s1)", "aggregate", fmt(C.agg[i], 1) + " tok/s") + sep +
+                  row("var(--s2)", "per-req median", fmt(C.per[i], 1) + " tok/s") +
                   row(null, "per-req range", rangeTxt(CP[i], 1)) +
                   row(null, "TTFT p50", fmt(C.t50[i], 1) + " ms")
   }));
@@ -1156,7 +1182,7 @@ if (D.pre.depths.length > 1) {
   const Q = D.pre, QP = Q.passes || [];
   mount("cb-prefill", (b, W) => lines(b, W, {
     id: "pre", aria: "Prefill throughput by input depth.", height: 290,
-    x: Q.depths.map(depthLabel), xTitle: "TARGET INPUT DEPTH (TOKENS)", yTitle: "PP T/S (MEDIAN)",
+    x: Q.depths.map(depthLabel), xTitle: "TARGET INPUT DEPTH (TOKENS)", yTitle: "PREFILL TOK/S",
     series: [{ name: "median", v: Q.med, color: "var(--s1)" }],
     band: { lo: Q.low, hi: Q.high, fill: "var(--s1-band)" },
     endFmt: v => fmt(v, 0),
