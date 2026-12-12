@@ -9,7 +9,7 @@ Run eight workloads spanning code, file edits, math, reasoning, JSON, prose,
 summarization and chat. Compare two servers with a paired A/B test, or open the
 **standalone HTML report** to explore one run offline.
 
-[![Qwen4 report in dark mode showing headline metrics, decode rates and stream-update gaps across eight workloads](docs/img/report-overview-dark.png)](https://htmlpreview.github.io/?https://github.com/GGZ14/BetterBench/blob/main/docs/example-report.html)
+[![Qwen4 report in dark mode showing headline metrics, decode rates and stream-update gaps across eight workloads](docs/img/qwen4-report-overview-dark.png)](https://htmlpreview.github.io/?https://github.com/GGZ14/BetterBench/blob/main/docs/example-report.html)
 
 **[Explore the Qwen4 report](https://htmlpreview.github.io/?https://github.com/GGZ14/BetterBench/blob/main/docs/example-report.html)** · [Read the charts](#the-html-report) · [Quickstart](#quickstart)
 
@@ -243,7 +243,7 @@ coefficient of variation (CV). In this example, file edits ranged from **305.4 t
 534.1 tok/s** across five passes, so the median alone hides substantial variation.
 
 <p align="center">
-  <img src="docs/img/report-tooltip.png" width="640"
+  <img src="docs/img/qwen4-report-tooltip.png" width="640"
        alt="Qwen4 file-edit tooltip showing a median of 419.1 tok/s, an IQR of 47.1 and a CV of 19.5% across five passes.">
 </p>
 
@@ -254,7 +254,7 @@ Read the two charts together. At eight concurrent requests, this run reached
 the 99th percentile was about **395 ms**. With 48 requests at that level, a
 single slow response can move the tail considerably.
 
-![Qwen4 total throughput rises as the median rate per request falls. The gap between median and p99 time to first token widens from one to eight concurrent requests.](docs/img/report-concurrency.png)
+![Qwen4 total throughput rises as the median rate per request falls. The gap between median and p99 time to first token widens from one to eight concurrent requests.](docs/img/qwen4-report-concurrency.png)
 
 ### Check longer prompts
 
@@ -262,7 +262,7 @@ The prefill chart plots median prompt processing speed against target input
 length. Hover over a point to compare the target with the actual token count.
 The shaded band spans the 1% low to the 99% high.
 
-![Qwen4 prefill at target lengths from 2K to 64K tokens. Median throughput peaks near 15,000 tok/s at 8K.](docs/img/report-prefill.png)
+![Qwen4 prefill at target lengths from 2K to 64K tokens. Median throughput peaks near 15,000 tok/s at 8K.](docs/img/qwen4-report-prefill.png)
 
 ### Read the full numbers
 
@@ -271,14 +271,14 @@ median. This run includes single-stream results, the concurrency sweep, the
 reasoning and answer split, and the prefill sweep. A dagger (`†`) flags a
 percentile with too few observations to estimate the tail reliably.
 
-![Qwen4 tables with individual observations, median markers, sample-size warnings and counts of runs that never reached an answer.](docs/img/report-tables.png)
+![Qwen4 tables with individual observations, median markers, sample-size warnings and counts of runs that never reached an answer.](docs/img/qwen4-report-tables.png)
 
 ### Switch themes or print
 
 The report opens in dark mode. Select the sun icon at the top right for light
 mode, or the moon to switch back. Printing uses a light background automatically.
 
-![The Qwen4 report in light mode with the same headline metrics and paired category charts.](docs/img/report-overview.png)
+![The Qwen4 report in light mode with the same headline metrics and paired category charts.](docs/img/qwen4-report-overview.png)
 
 ## Why it can see 1%
 
