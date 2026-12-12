@@ -25,7 +25,7 @@ import numpy as np
 
 from .html_report import _pretty_ts
 from .metrics import paired_compare
-from .report import (combined_score, concurrency_rows, phases_present,
+from .report import (_gpu_models, combined_score, concurrency_rows, phases_present,
                      prefill_rows, report_is_batched, single_rows)
 
 
@@ -74,6 +74,8 @@ def gpu_label(env: dict) -> str | None:
     ``mismatch_chips`` (pair page) compares this same normalized value.
     """
     gpu = env.get("gpu") or {}
+    if gpu.get("models"):
+        return _gpu_models(gpu) or None
     for key in ("nvidia_smi", "rocm_smi_productname"):
         val = gpu.get(key)
         if not val:

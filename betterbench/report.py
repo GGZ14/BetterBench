@@ -1,11 +1,55 @@
 """Turn a results.json into a human-readable markdown report."""
 from __future__ import annotations
 
+import csv
+from collections import Counter
+
 import numpy as np
 
 from .client import classify_chunking
 from .metrics import (Dist, enough_samples_for_percentile, itl_to_rate_samples,
                       summarize)
+
+
+def _gpu_models(gpu: dict) -> str:
+    """Read current adapter names and legacy vendor CSV records."""
+    models = gpu.get("models") or gpu.get("nvidia_smi") or gpu.get("rocm_smi_productname") or []
+    if isinstance(models, str):
+        models = models.splitlines()
+    names = []
+    for line in models:
+        if not line:
+            continue
+        fields = next(csv.reader([str(line)], skipinitialspace=True), [])
+        if not fields:
+            continue
+        name = fields[0].strip()
+        if gpu.get("rocm_smi_productname"):
+            if name.lower() == "device":
+                continue
+            if name.lower().startswith("card") and len(fields) > 1:
+                name = fields[1].strip()
+        elif gpu.get("models"):
+            name = str(line).strip()
+        if name:
+            names.append(name)
+    return " · ".join(f"{n} × {name}" if n > 1 else name
+                      for name, n in Counter(names).items()) or str(gpu.get("vendor") or "").upper()
+
+
+def hardware_summary(env: dict) -> dict[str, str]:
+    """Display only the recorded host, even when rendering on another machine."""
+    cpu = env.get("cpu") or {}
+    threads = cpu.get("logical_cpus")
+    processor = cpu.get("model") or ""
+    if threads:
+        processor = " · ".join(filter(None, [processor, f"{threads} logical CPUs"]))
+    total = env.get("memory_bytes")
+    ram = ""
+    if isinstance(total, (int, float)) and total > 0:
+        size = f"{total / 2**30:,.1f}".removesuffix(".0")
+        ram = f"{size} GiB"
+    return {"CPU": processor, "GPU": _gpu_models(env.get("gpu") or {}), "Memory": ram}
 
 
 def run_gaps_ms(r: dict) -> list[float]:
@@ -308,9 +352,9 @@ def render_markdown(results: dict) -> str:
     notes = fp.get("notes") or {}
     if notes:
         L.append("- **notes**: " + "  ·  ".join(f"`{k}={v}`" for k, v in notes.items()))
-    gpu = fp.get("gpu", {})
-    if gpu:
-        L.append(f"- **gpu**: {gpu.get('vendor','?')} {gpu.get('nvidia_smi', gpu.get('rocm_smi_productname',''))}")
+    hardware = [f"**{key}** {value}" for key, value in hardware_summary(fp).items() if value]
+    if hardware:
+        L.append("- Benchmark host · " + " · ".join(hardware))
     L.append("")
 
     single = results.get("single_stream", {})

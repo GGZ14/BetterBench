@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.0
+
+### Changed
+
+- **Reports now show benchmark host hardware.** New runs record the CPU,
+  logical CPU count, GPU models and total system memory where available.
+  The HTML header groups these above the run settings and headline metrics.
+  Markdown reports include the same details. Older runs keep their original
+  metadata when rendered on a different machine.
+- **The HTML report's charts have been redrawn.** Charts sit in a
+  two-column card grid, with captions, legends and plots aligned row for row
+  across each pair, and they draw at their real pixel width, so the type stays
+  one size from a phone to a wide monitor. Decode throughput and the latency
+  chart beside it are now ranked horizontal rows, fastest first, in the same
+  category order, with values in a right-hand column. Line charts start at
+  zero, carry a value label at the end of each line, and use clean axis steps
+  (250 / 500 / 750, compact 10K once an axis reaches it).
+- **Every pass is now visible, not only its median.** A thin strip under each
+  decode bar places every pass from slowest to fastest, so a category whose
+  passes disagree shows it at a glance. The concurrency chart adds the
+  per-request median and a slowest-to-fastest request band beneath the
+  aggregate line. The `Full numbers` tables gain a `spread` column: a small
+  inline range strip (every observation, the IQR once there are four or more,
+  a median tick) on one scale per table. The strips are rendered in Python, so
+  they read with JavaScript off.
+
 ## 0.6.1
 
 **Upgrading:** prefill throughput may read lower again on servers whose KV

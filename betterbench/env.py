@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import platform
 import shutil
 import subprocess
@@ -19,6 +21,62 @@ def _run(cmd: list[str]) -> str | None:
     return None
 
 
+def cpu_info() -> dict[str, Any]:
+    name = None
+    if platform.system() == "Linux":
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    key, _, value = line.partition(":")
+                    if key.strip() in ("model name", "Hardware") and value.strip():
+                        name = value.strip()
+                        break
+        except OSError:
+            pass
+    elif platform.system() == "Darwin":
+        name = _run(["sysctl", "-n", "machdep.cpu.brand_string"])
+    elif platform.system() == "Windows":
+        name = _run(["powershell.exe", "-NoProfile", "-Command",
+                     "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name"])
+    return {"model": name or platform.processor() or platform.machine(),
+            "logical_cpus": os.cpu_count()}
+
+
+def memory_bytes() -> int | None:
+    try:
+        if platform.system() == "Darwin":
+            total = int(_run(["sysctl", "-n", "hw.memsize"]) or 0)
+        elif platform.system() == "Windows":
+            total = int(_run(["powershell.exe", "-NoProfile", "-Command",
+                              "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"]) or 0)
+        else:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            total = pages * os.sysconf("SC_PAGE_SIZE") if pages > 0 else 0
+        return total if total > 0 else None
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _display_adapters() -> list[str]:
+    """Fallback when vendor telemetry tools are unavailable."""
+    if platform.system() == "Darwin":
+        raw = _run(["system_profiler", "SPDisplaysDataType", "-json"])
+        try:
+            cards = json.loads(raw or "{}").get("SPDisplaysDataType", [])
+            return [c["sppci_model"] for c in cards if c.get("sppci_model")]
+        except (ValueError, TypeError, AttributeError):
+            return []
+    if platform.system() == "Windows":
+        return (_run(["powershell.exe", "-NoProfile", "-Command",
+                      "(Get-CimInstance Win32_VideoController).Name"]) or "").splitlines()
+    if shutil.which("lspci"):
+        lines = (_run(["lspci"]) or "").splitlines()
+        return [line.partition(": ")[2] for line in lines
+                if any(kind in line for kind in ("VGA compatible controller:", "3D controller:",
+                                                  "Display controller:"))]
+    return []
+
+
 def gpu_info() -> dict[str, Any]:
     """Try AMD then NVIDIA. Never fails; returns {} if nothing found."""
     info: dict[str, Any] = {}
@@ -27,16 +85,20 @@ def gpu_info() -> dict[str, Any]:
         clk = _run(["rocm-smi", "--showsclkrange"])
         if name:
             info["vendor"] = "amd"
-            info["rocm_smi_productname"] = name.splitlines()[-3:] if name else None
+            info["rocm_smi_productname"] = name.splitlines()
         if clk:
             info["sclk_range_raw"] = clk.splitlines()[:4]
-    elif shutil.which("nvidia-smi"):
+    if not info.get("rocm_smi_productname") and shutil.which("nvidia-smi"):
         q = _run(["nvidia-smi",
                   "--query-gpu=name,driver_version,clocks.sm,temperature.gpu,power.draw",
                   "--format=csv,noheader"])
         if q:
             info["vendor"] = "nvidia"
             info["nvidia_smi"] = q.splitlines()
+    if not (info.get("nvidia_smi") or info.get("rocm_smi_productname")):
+        adapters = _display_adapters()
+        if adapters:
+            info["models"] = adapters
     return info
 
 
@@ -48,6 +110,8 @@ def fingerprint(endpoint: str, model: str, extra: dict | None = None) -> dict[st
         "python": platform.python_version(),
         "endpoint": endpoint,
         "model": model,
+        "cpu": cpu_info(),
+        "memory_bytes": memory_bytes(),
         "gpu": gpu_info(),
     }
     if extra:
@@ -62,6 +126,5 @@ def fingerprint(endpoint: str, model: str, extra: dict | None = None) -> dict[st
 
 
 def content_hash(obj) -> str:
-    import json
     return hashlib.sha256(json.dumps(obj, sort_keys=True,
                                      default=str).encode()).hexdigest()[:16]

@@ -244,6 +244,11 @@ re-renders one from a saved result at any time. It is a **single file** — the 
 hand-drawn SVG, so there is no chart library, no CDN, no fonts to fetch and no build step.
 Open it offline, attach it to an email, drop it in a PR.
 
+The header shows the CPU, GPU and total system memory detected on the machine running
+BetterBench. When the endpoint is remote, these describe the client. Use run notes
+such as `--note server_gpu="2 × H100"` to document the server. Re-rendering a saved
+result uses only the hardware recorded at run time.
+
 **[→ Open the example report](https://htmlpreview.github.io/?https://github.com/GGZ14/BetterBench/blob/main/docs/example-report.html)**
 &nbsp;·&nbsp; [`docs/example-report.html`](docs/example-report.html)
 

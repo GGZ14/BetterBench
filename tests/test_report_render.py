@@ -153,3 +153,63 @@ def test_render_sections_and_render_document_compose_to_the_document():
     end = golden.index(";\nconst NS", start)
     snippet = golden[start + len('"use strict";\nconst D = '):end]
     assert json.dumps(sections["data"]) == snippet
+
+
+def test_spread_strips_render_server_side_for_every_table():
+    """The per-pass range strips are inline SVG in the tables, so they read
+    with JS off, and each one names its observation count for screen readers."""
+    html = render_html(_wide_results())
+    tables = html[html.index("<details open>"):]
+    assert tables.count('<svg class="spark"') == 2 + 3 + 3   # single, conc, live prefill
+    assert 'aria-label="3 requests: min 119.8, median 120.5, max 121.2 t/s"' in tables
+    assert 'aria-label="1 pass: min 100.0, median 100.0, max 100.0 t/s"' in tables
+
+
+def test_chart_data_carries_the_raw_passes_behind_each_row():
+    from betterbench.html_report import render_sections
+    d = render_sections(_wide_results())["data"]
+    assert d["decodePasses"] == [[100.0], [100.0]]
+    assert d["conc"]["perPasses"][0] == [119.8, 120.5, 121.2]
+    assert d["pre"]["passes"] == [[108.7, 113.6], [107.7, 109.9], [108.5, 109.0]]
+
+
+def test_cards_always_emit_four_rows_for_the_subgrid():
+    from betterbench.html_report import _figure
+    bare = _figure("x", "t", "d")
+    assert '<div class="legend"></div>' in bare and '<p class="note"></p>' in bare
+    assert '<figure class="wide">' in _figure("x", "t", "d", wide=True)
+
+
+def test_hardware_is_recorded_escaped_and_grouped():
+    run = _results(1)
+    run["env"] = {"cpu": {"model": "X & Y", "logical_cpus": 16},
+                  "memory_bytes": 24 * 2**30,
+                  "gpu": {"nvidia_smi": ["A <B>, 555, 900 MHz, 40, 50 W"] * 2}}
+    html = render_html(run)
+    assert "X &amp; Y · 16 logical CPUs" in html
+    assert "2 × A &lt;B&gt;" in html and "900 MHz" not in html
+    assert html.index("24 GiB") < html.index('class="tiles"')
+    assert "24 GiB" in render_markdown(run)
+
+
+def test_saved_report_does_not_fill_in_missing_hardware():
+    run = _results(1)
+    assert render_html(run).count("Not recorded") == 3
+    run["env"]["gpu"] = {"rocm_smi_productname": ["device,Card series", "card0,AMD MI300X"]}
+    html = render_html(run)
+    assert "AMD MI300X" in html and "Card series" not in html
+    assert html.count("Not recorded") == 2
+
+
+def test_host_capture_without_vendor_tools(monkeypatch):
+    from betterbench import env
+    monkeypatch.setattr(env.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(env.shutil, "which", lambda _: None)
+    monkeypatch.setattr(env.os, "cpu_count", lambda: 12)
+    replies = {"machdep.cpu.brand_string": "Apple M4 Pro", "hw.memsize": str(24 * 2**30),
+               "-json": '{"SPDisplaysDataType":[{"sppci_model":"Apple M4 Pro"}]}'}
+    monkeypatch.setattr(env, "_run", lambda cmd: replies.get(cmd[-1]))
+    fp = env.fingerprint("remote", "model")
+    assert fp["cpu"] == {"model": "Apple M4 Pro", "logical_cpus": 12}
+    assert fp["gpu"]["models"] == ["Apple M4 Pro"]
+    assert fp["memory_bytes"] == 24 * 2**30
