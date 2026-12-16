@@ -12,27 +12,30 @@ from .metrics import (Dist, enough_samples_for_percentile, itl_to_rate_samples,
 
 
 def _gpu_models(gpu: dict) -> str:
-    """Read current adapter names and legacy vendor CSV records."""
-    models = gpu.get("models") or gpu.get("nvidia_smi") or gpu.get("rocm_smi_productname") or []
+    """Read current adapter names and every vendor CSV record present."""
+    names: list[str] = []
+    models = gpu.get("models") or []
     if isinstance(models, str):
         models = models.splitlines()
-    names = []
-    for line in models:
-        if not line:
-            continue
-        fields = next(csv.reader([str(line)], skipinitialspace=True), [])
-        if not fields:
-            continue
-        name = fields[0].strip()
-        if gpu.get("rocm_smi_productname"):
-            if name.lower() == "device":
+    names.extend(str(line).strip() for line in models if str(line).strip())
+    for key, rocm in (("nvidia_smi", False), ("rocm_smi_productname", True)):
+        lines = gpu.get(key) or []
+        if isinstance(lines, str):
+            lines = lines.splitlines()
+        for line in lines:
+            if not line:
                 continue
-            if name.lower().startswith("card") and len(fields) > 1:
-                name = fields[1].strip()
-        elif gpu.get("models"):
-            name = str(line).strip()
-        if name:
-            names.append(name)
+            fields = next(csv.reader([str(line)], skipinitialspace=True), [])
+            if not fields:
+                continue
+            name = fields[0].strip()
+            if rocm:
+                if name.lower() == "device":
+                    continue
+                if name.lower().startswith("card") and len(fields) > 1:
+                    name = fields[1].strip()
+            if name:
+                names.append(name)
     return " · ".join(f"{n} × {name}" if n > 1 else name
                       for name, n in Counter(names).items()) or str(gpu.get("vendor") or "").upper()
 

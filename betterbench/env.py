@@ -78,23 +78,30 @@ def _display_adapters() -> list[str]:
 
 
 def gpu_info() -> dict[str, Any]:
-    """Try AMD then NVIDIA. Never fails; returns {} if nothing found."""
+    """Ask every vendor telemetry tool present; never stop at the first.
+
+    A mixed-vendor host can have rocm-smi answering for an AMD card while an
+    NVIDIA card serves the endpoint, so recording only the first tool hides
+    the card that ran the benchmark. Never fails; returns {} if nothing found.
+    """
     info: dict[str, Any] = {}
     if shutil.which("rocm-smi"):
         name = _run(["rocm-smi", "--showproductname", "--csv"])
         clk = _run(["rocm-smi", "--showsclkrange"])
         if name:
-            info["vendor"] = "amd"
             info["rocm_smi_productname"] = name.splitlines()
         if clk:
             info["sclk_range_raw"] = clk.splitlines()[:4]
-    if not info.get("rocm_smi_productname") and shutil.which("nvidia-smi"):
+    if shutil.which("nvidia-smi"):
         q = _run(["nvidia-smi",
                   "--query-gpu=name,driver_version,clocks.sm,temperature.gpu,power.draw",
                   "--format=csv,noheader"])
         if q:
-            info["vendor"] = "nvidia"
             info["nvidia_smi"] = q.splitlines()
+    vendors = (["amd"] if info.get("rocm_smi_productname") else []) + \
+              (["nvidia"] if info.get("nvidia_smi") else [])
+    if vendors:
+        info["vendor"] = "+".join(vendors)
     if not (info.get("nvidia_smi") or info.get("rocm_smi_productname")):
         adapters = _display_adapters()
         if adapters:
