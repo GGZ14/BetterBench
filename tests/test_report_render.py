@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from betterbench.html_report import render_html
 from betterbench.report import render_markdown
 
@@ -28,7 +30,7 @@ def test_batched_markdown_has_no_itl_columns():
     md = render_markdown(_results(4.0))
     assert "update p50 (ms)" in md and "tok/update" in md
     assert "ITL 1% low" not in md
-    assert "1 of 1 runs streamed several tokens per update" in md
+    assert "1 of 1 runs delivered several tokens per update" in md
 
 
 def test_per_token_markdown_keeps_the_itl_columns():
@@ -217,3 +219,34 @@ def test_report_summary_skips_ties_and_incomplete_series():
     assert 'class="finding"' not in sections["header"]
     assert "Total at" not in sections["tiles"]
     assert 'class="profile"' not in render_sections(_results(1))["tiles"]
+
+
+def _bursty_results():
+    """A 26.12.1.1-era run from a server that sends single-token SSE messages
+    three at a time: stored as per_token, gaps of ~9 µs, ~9 µs, then a pause."""
+    gaps = []
+    for i in range(247):
+        gaps.append(0.009 if i % 3 < 2 else 9.0 + (i % 11))
+    rec = {"ok": True, "category": "chat", "ttft_ms": 50.0, "decode_tps": 255.0,
+           "update_gaps_ms": gaps, "completion_tokens": 248, "n_chunks": 248,
+           "tokens_per_update": 1.0, "chunking": "per_token", "finish_reason": "stop"}
+    return {"schema": 2, "corpus_version": "1.0", "env": {},
+            "config": {"weights": {"chat": 1.0}}, "single_stream": {"chat": [rec] * 10}}
+
+
+def test_bursty_single_token_stream_renders_the_gap_view():
+    from betterbench.html_report import render_sections
+    from betterbench.report import report_is_batched, single_rows
+    run = _bursty_results()
+    rows = single_rows(run)
+    assert report_is_batched(rows)
+    r = rows[0]
+    assert r["tok_per_update"] == pytest.approx(3.0, rel=0.02)
+    assert r["update_p50"] > 9.0                  # a delivery gap, not parse time
+    assert 18.0 < r["update_p99"] < 20.0
+    assert r["itl_med"] is None                   # no 111k tok/s "ITL"
+    sections = render_sections(run)
+    assert "Combined update p99" in sections["tiles"]
+    assert "ITL" not in sections["tiles"]
+    md = render_markdown(run)
+    assert "update p99 (ms)" in md and "ITL 1% low" not in md

@@ -162,7 +162,9 @@ combined score, and a latency pair that depends on what the server actually stre
 - **one token per update** — ITL as tokens/sec (1% low = slowest tokens / median / 99% high
   = fastest), exactly as before;
 - **several tokens per update** (speculative decoding — MTP, EAGLE, Medusa, n-gram,
-  DFlash2) — `update p50 / p99 (ms)` and `tok/update` instead. Tokens that arrive together
+  DFlash2 — or single-token messages that the server flushes several at a time) —
+  `update p50 / p99 (ms)` and `tok/update` instead. Messages less than 1 ms apart count
+  as one update. Tokens that arrive together
   in one network write have no time *between* them, so BetterBench reports the gap it
   measured rather than inventing a per-token number. p99 is the stutter.
 

@@ -20,6 +20,12 @@ Those tokens did not arrive at different times — they arrived together, in the
 same network write — so for tokens inside a chunk "time between tokens" has no
 answer. BetterBench does not invent one: it reports the measured update gap and
 the tokens per update instead, and leaves `itl_ms` empty.
+
+One token per SSE message is not enough on its own. Some servers flush two or
+three single-token messages in one write and then pause; the client reads them
+in one go and timestamps them microseconds apart — parse time, not token time.
+So messages that arrive within DELIVERY_GAP_MS of each other count as one
+*update* (one delivery), and every update-level number is built on deliveries.
 """
 from __future__ import annotations
 
@@ -44,6 +50,30 @@ from typing import Any
 # through 0.2.3 was ten times too loose.
 CHUNK_TOKEN_TOL = 0.02
 CHUNK_TOKEN_SLACK = 2
+
+# SSE messages closer together than this arrived in the same delivery. A gap
+# this small would be 1,000+ tok/s on one stream, which no decoder sustains;
+# what it actually measures is the client parsing a burst of messages that came
+# off the socket together.
+DELIVERY_GAP_MS = 1.0
+
+
+def delivery_gaps(gaps_ms: list[float]) -> list[float]:
+    """Gaps between deliveries, from the gaps between SSE messages.
+
+    Messages less than DELIVERY_GAP_MS after the previous one join its
+    delivery. Each returned gap runs from the start of one delivery to the
+    start of the next, so the series still sums to the same wall time. A stream
+    with no bursts comes back unchanged.
+    """
+    out: list[float] = []
+    acc = 0.0
+    for g in gaps_ms:
+        acc += g
+        if g >= DELIVERY_GAP_MS:
+            out.append(acc)
+            acc = 0.0
+    return out
 
 
 # Servers expose the thinking phase one of two ways: a separate delta field
@@ -164,8 +194,8 @@ class RunResult:
     category: str = ""
     prompt_id: str = ""
     ttft_ms: float | None = None
-    update_gaps_ms: list[float] = field(default_factory=list)  # measured, per chunk
-    tokens_per_update: float | None = None              # completion_tokens / n_chunks
+    update_gaps_ms: list[float] = field(default_factory=list)  # measured, per SSE message
+    tokens_per_update: float | None = None              # completion_tokens / n_deliveries
     chunking: str = "unknown"                           # per_token | batched | unknown
     decode_tps: float | None = None
     total_tps: float | None = None
@@ -197,13 +227,14 @@ class RunResult:
     def itl_ms(self) -> list[float]:
         """Per-token inter-token latency, in ms.
 
-        Only meaningful when the server streams one token per update, in which
-        case the update gap *is* the inter-token latency. Empty otherwise —
+        Only meaningful when the server delivers one token per update, in which
+        case the gap between deliveries *is* the inter-token latency. Empty otherwise —
         never synthesised by scaling a batched gap down. Being a property, it
         also stays out of `as_dict()`, so results.json carries the measured
         series once rather than twice.
         """
-        return self.update_gaps_ms if self.chunking == "per_token" else []
+        return (delivery_gaps(self.update_gaps_ms) if self.chunking == "per_token"
+                else [])
 
     def as_dict(self) -> dict:
         return dict(self.__dict__)
@@ -293,8 +324,12 @@ def _finalize(res: RunResult, tl: _Timeline, t0: float, t_end: float,
                           for i in range(1, len(chunk_times))]
 
     comp = res.completion_tokens or res.n_chunks
+    # Classify on deliveries, not SSE messages: a burst of single-token
+    # messages that arrived together is several tokens per update.
+    n_deliveries = res.n_chunks - (len(res.update_gaps_ms)
+                                   - len(delivery_gaps(res.update_gaps_ms)))
     res.chunking, res.tokens_per_update = classify_chunking(res.completion_tokens,
-                                                            res.n_chunks)
+                                                            n_deliveries)
     res.chunk_token_mismatch = (res.chunking == "batched")   # kept for old readers
     _resolve_split(res, tl, t0, comp)
 

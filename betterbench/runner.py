@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from .client import RunResult, is_context_length_error, stream_chat
+from .client import RunResult, delivery_gaps, is_context_length_error, stream_chat
 from .config import Config
 from .corpus import Prompt, nonce, with_nonce
 from .metrics import (paired_ci_halfwidth_pct, paired_compare,
@@ -236,7 +236,8 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
         # Median *stream-update* gap, not per-token ITL: on a speculative server
         # itl_ms is empty by construction, and pairing on it would drop every
         # pair (and used to raise TypeError on the None it left behind).
-        ma, mb = med(ra.update_gaps_ms), med(rb.update_gaps_ms)
+        ma = med(delivery_gaps(ra.update_gaps_ms))
+        mb = med(delivery_gaps(rb.update_gaps_ms))
         if ra.ok and rb.ok and ra.decode_tps and rb.decode_tps \
                 and ma is not None and mb is not None:
             a_tps.append(ra.decode_tps); b_tps.append(rb.decode_tps)

@@ -8,7 +8,8 @@ import statistics
 
 import pytest
 
-from betterbench.client import classify_chunking, stream_chat_sync
+from betterbench.client import (DELIVERY_GAP_MS, classify_chunking, delivery_gaps,
+                                stream_chat_sync)
 
 MSGS = [{"role": "user", "content": "hello"}]
 
@@ -96,3 +97,25 @@ def test_itl_stays_out_of_the_serialised_record(server):
 ])
 def test_classification_table(comp, n, expect):
     assert classify_chunking(comp, n)[0] == expect
+
+
+def test_delivery_gaps_merge_messages_that_arrived_together():
+    # 3 messages per burst: two parse-time gaps, then the real pause.
+    gaps = [0.009, 0.008, 12.0, 0.01, 0.009, 15.0, 0.007]
+    merged = delivery_gaps(gaps)
+    assert merged == pytest.approx([12.017, 15.019])
+    assert sum(merged) <= sum(gaps)                # start-to-start, nothing invented
+    clean = [10.0, 11.0, DELIVERY_GAP_MS]
+    assert delivery_gaps(clean) == clean           # no burst, unchanged
+
+
+def test_single_token_messages_sent_in_bursts_are_batched(server):
+    """One token per SSE message is not one token per delivery: a server that
+    flushes three messages together and then pauses has no 9 µs ITL."""
+    base = server(ttft_ms=5.0, itl_ms=4.0, tokens=60, burst=3)
+    r = _run(base, max_tokens=60)
+    assert r.n_chunks >= 59                         # still one token per message
+    assert r.chunking == "batched"
+    assert r.tokens_per_update == pytest.approx(3.0, rel=0.1)
+    assert r.itl_ms == []
+    assert min(delivery_gaps(r.update_gaps_ms)) >= DELIVERY_GAP_MS

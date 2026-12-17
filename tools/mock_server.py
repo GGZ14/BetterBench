@@ -20,7 +20,7 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                  stall_ms: float = 0.0, usage_extra_tokens: int = 0,
                  no_usage: bool = False, reasoning: str = "off",
                  reasoning_tokens: int = 0, finish_reason: str = "stop",
-                 api_key: str | None = None):
+                 api_key: str | None = None, burst: int = 1):
     """Build the request handler.
 
     Beyond the fixed-timing defaults (one token per chunk, which is what the
@@ -29,6 +29,9 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
 
       tokens_per_chunk    pack N tokens into each SSE delta, as speculative
                           decoding does — the shape that has no per-token ITL
+      burst               write N SSE messages in one flush, then pause for N
+                          token times — single-token messages that still
+                          arrive together, as some servers send them
       stall_every/_ms     inject a known long gap, so a tail assertion has a
                           ground truth
       usage_extra_tokens  report more completion_tokens than deltas sent (EOS),
@@ -127,9 +130,14 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
             self.send_header("Connection", "close")
             self.end_headers()
 
-            def sse(obj: dict):
-                self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode())
-                self.wfile.flush()
+            pending: list[bytes] = []
+
+            def sse(obj: dict, hold: bool = False):
+                pending.append(("data: " + json.dumps(obj) + "\n\n").encode())
+                if not hold:
+                    self.wfile.write(b"".join(pending))
+                    self.wfile.flush()
+                    pending.clear()
 
             time.sleep(ttft_ms / 1000.0)
             per = max(1, tokens_per_chunk)
@@ -152,11 +160,12 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                     delta = {"content": text}
                 else:
                     delta = {"content": text}
-                sse({"choices": [{"delta": delta, "finish_reason": None}]})
                 emitted += k
                 chunk_i += 1
-                if emitted < n:
-                    gap = itl_ms * k
+                held = burst > 1 and chunk_i % burst and emitted < n
+                sse({"choices": [{"delta": delta, "finish_reason": None}]}, hold=held)
+                if emitted < n and not held:
+                    gap = itl_ms * k * max(1, burst)
                     if stall_every and chunk_i % stall_every == 0:
                         gap += stall_ms
                     time.sleep(gap / 1000.0)
@@ -182,6 +191,8 @@ def main():
     ap.add_argument("--tokens", type=int, default=120)
     ap.add_argument("--tokens-per-chunk", type=int, default=1,
                     help="pack N tokens into each SSE update (speculative decoding)")
+    ap.add_argument("--burst", type=int, default=1,
+                    help="write N single-token updates per flush, then pause")
     ap.add_argument("--stall-every", type=int, default=0)
     ap.add_argument("--stall-ms", type=float, default=0.0)
     ap.add_argument("--usage-extra-tokens", type=int, default=0)
@@ -199,7 +210,8 @@ def main():
                                            no_usage=a.no_usage,
                                            reasoning=a.reasoning,
                                            reasoning_tokens=a.reasoning_tokens,
-                                           finish_reason=a.finish_reason))
+                                           finish_reason=a.finish_reason,
+                                           burst=a.burst))
     print(f"mock server on http://127.0.0.1:{a.port}  ttft={a.ttft_ms}ms itl={a.itl_ms}ms")
     srv.serve_forever()
 

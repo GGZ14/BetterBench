@@ -7,7 +7,9 @@ server's reported `usage`.
 
 - **TTFT** — time from request send to the first content-bearing chunk (ms). Captures prefill
   and, under load, queueing.
-- **Stream-update gap** — the wall-clock time between one SSE update and the next (ms).
+- **Stream-update gap** — the wall-clock time between one update and the next (ms). An
+  update is one *delivery*: SSE messages that arrive less than 1 ms apart count as one (see
+  "Chunk ↔ token reconciliation").
   This is the measured quantity; everything below is derived from it or from the server's
   own `usage` counts. Reported as **update p50** (the typical rhythm) and **update p99**
   (the stutter).
@@ -75,6 +77,16 @@ so a genuinely 1:1 stream lands one or two tokens above its update count regardl
 length. A ratio alone passes that on a 900-token generation and fails it on a 16-token
 prefill probe. The ratio is deliberately tight, because whatever it admits is the worst-case
 error in any per-token latency then reported.
+
+The count compared is *deliveries*, not SSE messages. Some servers send one token per
+message but flush two or three messages in a single write and then pause. The client reads
+such a burst in one go, so the messages get timestamps a few microseconds apart — the time
+it takes to parse them, not the time between tokens. Turned into rates, those gaps read as
+100,000+ tok/s and hide the real pause. So a message that arrives less than 1 ms after the
+previous one joins its delivery (no single stream decodes at 1,000 tok/s), and a stream of
+single-token messages sent three at a time is reported as about 3 tokens per update. The
+merge happens when the report is built, from the stored message gaps, so results recorded
+before it was added re-render under the same rule.
 
 Anything else is `chunk_token_mismatch`, and BetterBench reports update gaps and tokens per
 update instead. **It never converts an update gap into a per-token latency.** If `usage` is

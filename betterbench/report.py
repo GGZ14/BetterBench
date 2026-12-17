@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .client import classify_chunking
+from .client import classify_chunking, delivery_gaps
 from .metrics import (Dist, enough_samples_for_percentile, itl_to_rate_samples,
                       summarize)
 
@@ -26,12 +26,23 @@ def run_gaps_ms(r: dict) -> list[float]:
     return list(itl)
 
 
-def run_tokens_per_update(r: dict) -> float | None:
-    tpu = r.get("tokens_per_update")
-    if tpu:
-        return tpu
-    comp, n = r.get("completion_tokens"), r.get("n_chunks")
-    return (comp / n) if comp and n else None
+def run_delivery_gaps(r: dict) -> list[float]:
+    """Gaps between deliveries: SSE messages that arrived together merged.
+
+    Derived from the stored message gaps at render time, so results recorded
+    before deliveries existed re-render with the same rule as fresh ones.
+    """
+    return delivery_gaps(run_gaps_ms(r))
+
+
+def run_deliveries(r: dict) -> int:
+    """How many separate deliveries the run's stream arrived in: the message
+    count less every message that joined the delivery before it."""
+    gaps = run_gaps_ms(r)
+    n = r.get("n_chunks")
+    if not n:
+        return len(delivery_gaps(gaps)) + 1 if gaps else 0
+    return n - (len(gaps) - len(delivery_gaps(gaps)))
 
 
 def run_chunking(r: dict) -> str:
@@ -39,10 +50,11 @@ def run_chunking(r: dict) -> str:
 
     Re-derived from the recorded counts rather than trusting the stored
     `chunk_token_mismatch`, so a schema-1 file written under the old 10%
-    tolerance is judged by exactly the same rule as a fresh one. The stored flag
-    is only a fallback for a record that has no usage counts at all.
+    tolerance — or a file written before bursts of messages were merged into
+    deliveries — is judged by exactly the same rule as a fresh one. The stored
+    flag is only a fallback for a record that has no usage counts at all.
     """
-    comp, n = r.get("completion_tokens"), r.get("n_chunks")
+    comp, n = r.get("completion_tokens"), run_deliveries(r)
     if comp and n:
         return classify_chunking(comp, n)[0]
     if r.get("chunk_token_mismatch"):
@@ -51,7 +63,7 @@ def run_chunking(r: dict) -> str:
 
 
 def run_is_batched(r: dict) -> bool:
-    """Did this run pack several tokens into one stream update?"""
+    """Did several tokens arrive in one stream update (one delivery)?"""
     return run_chunking(r) == "batched"
 
 
@@ -59,9 +71,9 @@ def _collect(recs: list[dict]):
     ok = [r for r in recs if r.get("ok")]
     ttft = [r["ttft_ms"] for r in ok if r.get("ttft_ms")]
     dtps = [r["decode_tps"] for r in ok if r.get("decode_tps")]
-    gaps = [x for r in ok for x in run_gaps_ms(r)]
+    gaps = [x for r in ok for x in run_delivery_gaps(r)]
     comp = [r.get("completion_tokens") or 0 for r in ok]
-    chunks = [r.get("n_chunks") or 0 for r in ok]
+    chunks = [run_deliveries(r) for r in ok]
     batched = sum(1 for r in ok if run_is_batched(r))
     return ttft, dtps, gaps, comp, chunks, batched
 
@@ -103,7 +115,7 @@ def _category_row(cat: str, recs: list[dict]) -> dict:
         "batched": batched > 0,
         "decode_med": dtps_d.median, "decode_iqr": dtps_d.iqr, "decode_cv": dtps_d.cv,
     }
-    # Per-token ITL exists only when the server streams one token per chunk.
+    # Per-token ITL exists only when the server delivers one token per update.
     # When several tokens land in one update they arrived together, so there is
     # no "time between" them to report — and inventing one wrecks both tails.
     if batched or not gaps:
@@ -316,9 +328,10 @@ def render_markdown(results: dict) -> str:
         batched = report_is_batched(rows)
         L.append("## Single-stream (batch = 1)\n")
         if batched:
-            L.append("This server packs several tokens into one stream update "
-                     "(speculative decoding), so there is no per-token latency to "
-                     "report — the tokens in an update arrive together. **update "
+            L.append("This server delivers several tokens per stream update "
+                     "(speculative decoding, or several messages flushed together), "
+                     "so there is no per-token latency to report — the tokens in an "
+                     "update arrive together. **update "
                      "p50/p99** is the measured wall-clock gap between updates "
                      "(p99 is the stutter); **tok/update** is how many tokens land "
                      "per update. TTFT in ms; decode = per-run tok/s.\n")
@@ -332,7 +345,7 @@ def render_markdown(results: dict) -> str:
                          f"{_fmt(r['decode_iqr'])} | {r['decode_cv']*100:.1f}% |")
         else:
             L.append("ITL columns are tokens/sec: **1% low** = slowest tokens (stutter), "
-                     "**median**, **99% high** = fastest. This server streams one token "
+                     "**median**, **99% high** = fastest. This server delivers one token "
                      "per update, so the update gap *is* the inter-token latency. "
                      "TTFT in ms; decode = per-run tok/s.\n")
             L.append("| category | passes | TTFT p50 | TTFT p99 | ITL 1% low | ITL median | ITL 99% high | decode t/s (med) | ±IQR | CV |")
@@ -355,7 +368,7 @@ def render_markdown(results: dict) -> str:
         n_batched = sum(r["batched_runs"] for r in rows)
         n_runs = sum(r["runs"] for r in rows)
         if n_batched:
-            L.append(f"\n*{n_batched} of {n_runs} runs streamed several tokens per "
+            L.append(f"\n*{n_batched} of {n_runs} runs delivered several tokens per "
                      f"update (`chunk_token_mismatch`). Per-token ITL is not reported "
                      f"for them — see METHODOLOGY.md §chunk-token.*")
         L.append("")

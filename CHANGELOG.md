@@ -1,5 +1,21 @@
 # Changelog
 
+## 26.12.2.2
+
+### Fixed
+
+- **Servers that flush single-token messages in bursts now get the
+  stream-update gap view.** Some servers send one token per SSE message but
+  write two or three messages at once and then pause. BetterBench saw one
+  token per message and showed per-token ITL, which turned the microsecond
+  gaps inside each burst into 100,000+ tok/s and hid the real pause. Messages
+  that arrive less than 1 ms apart now count as one update, so these streams
+  show update p50/p99 and about 3 tokens per update. Existing results files
+  re-render under the new rule without re-running.
+- `betterbench ab` compares the median gap between updates on the same
+  basis, so burst timing no longer drives its gap comparison.
+- The mock server gains `--burst N` to reproduce this stream shape.
+
 ## 26.12.2.1
 
 ### Removed
