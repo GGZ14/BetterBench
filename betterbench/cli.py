@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from . import CORPUS_VERSION, RESULTS_SCHEMA, __version__
-from .client import get_model_context
+from .client import get_model_info
 from .config import Config
 from .corpus import load_corpus
 from .env import content_hash, fingerprint
@@ -202,13 +202,15 @@ def cmd_run(args):
     results["env"]["corpus_hash"] = content_hash(
         {c: [p.id for p in ps] for c, ps in corpus.items()})
 
-    # Resolve the model's context window: explicit override, else auto-detect.
-    # Used to skip prefill depths and cache seeds that wouldn't fit (avoids
-    # HTTP 400s mid-sweep), so only those phases earn the extra round trip.
-    max_ctx = cfg.max_model_len
+    # Probe /v1/models once, before measuring: the context window (explicit
+    # --max-model-len wins; used to skip prefill depths and cache seeds that
+    # wouldn't fit) and the serving artifact's file basename. The served id
+    # is often quant-ambiguous — every quant answers to the same family name
+    # — while results should name what was actually measured.
+    probe_ctx, model_file = get_model_info(args.endpoint, args.model,
+                                           api_key=api_key)
+    max_ctx = cfg.max_model_len or probe_ctx
     if cfg.run_prefill or cfg.run_cache:
-        max_ctx = max_ctx or get_model_context(args.endpoint, args.model,
-                                                api_key=api_key)
         if max_ctx:
             print(f"model max context: {max_ctx} tokens"
                   f"{'' if cfg.max_model_len else ' (auto-detected from /v1/models)'}")
@@ -216,6 +218,8 @@ def cmd_run(args):
             print("model max context: unknown — will skip any depth the server rejects "
                   "(pass --max-model-len to skip up front)")
     results["env"]["max_model_len"] = max_ctx
+    if model_file:
+        results["env"]["model_file"] = model_file
 
     # Settle the destination here, before the measuring starts. Every check that
     # can abort a run without measuring anything — phases, corpus — is already
@@ -291,6 +295,9 @@ def cmd_ab(args):
                       {"categories": list(corpus.keys()),
                        "endpoint_b": args.endpoint_b,
                        "notes": dict(args.note or [])})
+    _, model_file = get_model_info(args.endpoint_a, args.model, api_key=key_a)
+    if model_file:
+        env["model_file"] = model_file
     # Settle the destination before measuring — see cmd_run.
     out = _resolve_out(args.out, args.model, args.name, "ab.json")
     print(f"output: {out}")

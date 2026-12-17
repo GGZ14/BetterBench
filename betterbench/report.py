@@ -363,8 +363,14 @@ def render_markdown(results: dict) -> str:
     cfg = results.get("config", {})
     phases = phases_present(results)
     L.append(f"# BetterBench report\n")
+    # The serving artifact's file (probed basename) names the quant/variant
+    # the served id leaves ambiguous; the id stays as provenance beside it.
+    model_disp = fp.get("model_file") or fp.get("model", "?")
+    model_txt = f"`{model_disp}`"
+    if fp.get("model_file") and fp.get("model") and fp["model"] != model_disp:
+        model_txt += f" (served `{fp['model']}`)"
     L.append(f"- **endpoint**: `{fp.get('endpoint','?')}`  ·  **model**: "
-             f"`{fp.get('model','?')}`  ·  **host**: {fp.get('host','?')}")
+             f"{model_txt}  ·  **host**: {fp.get('host','?')}")
     bits = [f"- **corpus**: v{results.get('corpus_version','?')}",
             f"**sampling**: {'greedy' if cfg.get('greedy') else 'temp '+str(cfg.get('temperature'))}"]
     # passes/cat describes the single-stream phase; on a prefill- or

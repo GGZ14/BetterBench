@@ -87,6 +87,11 @@ def _header(results, cfg, env, data=None) -> str:
         chips.append(_chip(f'phases: {_esc(", ".join(phases) or "none")}'))
     if cfg.get("concurrency_multiturn"):
         chips.append(_chip("multiturn concurrency"))
+    # The probed artifact file names the quant the served id hides; when it
+    # headlines the page, the id itself rides along as a chip.
+    if env.get("model_file") and env.get("model") \
+            and env["model"] != env["model_file"]:
+        chips.append(_chip(f'served as <code>{_esc(env["model"])}</code>'))
     ctx = env.get("max_model_len")
     if ctx:
         chips.append(_chip(f"{int(ctx):,} tok context"))
@@ -108,7 +113,7 @@ def _header(results, cfg, env, data=None) -> str:
           </svg>
         </button>
       </div>
-      <h1>{_esc(env.get("model", "Benchmark run"))}</h1>
+      <h1>{_esc(env.get("model_file") or env.get("model", "Benchmark run"))}</h1>
     <div class="runbar">{"".join(chips)}</div>
     {_finding(data) if data else ""}
   </header>"""
@@ -594,7 +599,7 @@ def render_sections(results: dict) -> dict:
         figures = '  <section class="charts">\n' + "\n".join(figs) + "\n  </section>"
 
     return {
-        "title": _esc(f'BetterBench — {env.get("model", "run")}'),
+        "title": _esc(f'BetterBench — {env.get("model_file") or env.get("model", "run")}'),
         "header": _header(results, cfg, env, data),
         "tiles": _tiles(comb, conc, data),
         "figures": figures,
