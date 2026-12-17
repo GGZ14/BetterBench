@@ -52,6 +52,13 @@ betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 --decode --con
 betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 --passes 10
 betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 --quick
 
+# Measure prefix caching the way an agent stresses it: multi-turn sessions
+# that replay their own history — the server's replies included — every turn
+betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 --cache
+# ...or run the concurrency sweep as simultaneous conversations, one per level
+betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 --concurrency \
+                --concurrency-multiturn
+
 # Record what the run actually was, so two results can be compared later
 betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 \
                 --note image=v0.9.3 --note quant=mxfp4 --note kv=fp8 --note tp=2

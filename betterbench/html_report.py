@@ -16,10 +16,10 @@ import statistics
 from datetime import datetime
 
 from . import __version__
-from .report import (PHASE_SECTIONS, cache_hits, combined_score, concurrency_rows,
-                     has_reasoning_evidence, phases_present, prefill_rows,
-                     reasoning_rows, report_is_batched, sample_gate,
-                     single_rows, truncation_summary)
+from .report import (PHASE_SECTIONS, cache_hits, cache_rows, combined_score,
+                     concurrency_rows, has_reasoning_evidence, phases_present,
+                     prefill_rows, reasoning_rows, report_is_batched,
+                     sample_gate, single_rows, truncation_summary)
 
 
 def _num(x):
@@ -302,7 +302,8 @@ def _reasoning_table(rrows) -> list[str]:
                     "TTFA p50 (ms)", "never reached answer"], body)]
 
 
-def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None) -> list | str:
+def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
+            mt=()) -> list | str:
     passes = passes or {}
     dpass = passes.get("decode") or [[] for _ in rows]
     cpass = passes.get("conc") or [[] for _ in conc]
@@ -362,6 +363,21 @@ def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None) -> list 
             ["target depth", "prompt tok med", "TTFT p50", "PP 1% low", "PP median", "PP 99% high",
              "spread"],
             body))
+    if mt:
+        reported = any(r["reported"] for r in mt)
+        body = []
+        for r in mt:
+            body.append([r["turn"], r["n"], _fmt(r["prompt_med"], 0),
+                         _fmt(r["cached_med"], 0) if reported else "—",
+                         f"{r['hit_med'] * 100:.0f}%" if reported and r["hit_med"] is not None else "—",
+                         _fmt(r["ttft_p50"]), _fmt(r["noncached_med"])])
+        caption = ("Multi-turn prefix cache · history replayed every turn")
+        if not reported:
+            caption += " · server does not report cached tokens; read TTFT growth"
+        out.append(_table(caption,
+                          ["turn", "sessions", "prompt tok med", "cached tok med",
+                           "hit", "TTFT p50", "noncached PP t/s"],
+                          body))
     if not out:
         return ""
     return f"""  <details open>
@@ -386,6 +402,7 @@ def render_sections(results: dict) -> dict:
     rows = single_rows(results)
     conc = concurrency_rows(results)
     pre = prefill_rows(results)
+    mtrows = cache_rows(results)
     comb = combined_score(results, rows)
     batched = report_is_batched(rows)
     rrows = reasoning_rows(results)
@@ -491,7 +508,7 @@ def render_sections(results: dict) -> dict:
         "header": _header(results, cfg, env, data),
         "tiles": _tiles(comb, conc, data),
         "figures": figures,
-        "tables": _tables(rows, conc, pre, env, batched, rrows, passes),
+        "tables": _tables(rows, conc, pre, env, batched, rrows, passes, mtrows),
         "footer": _footer(results, env, cfg),
         "data": data,
     }

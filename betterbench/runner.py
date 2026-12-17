@@ -17,6 +17,7 @@ from .config import Config
 from .corpus import Prompt, nonce, with_nonce
 from .metrics import (paired_ci_halfwidth_pct, paired_compare,
                       required_pairs_for_mde)
+from .multiturn import make_session_turns, run_session
 from .prefill import make_prefill_messages
 
 
@@ -70,18 +71,33 @@ async def concurrency_sweep(endpoint: str, model: str,
     flat = [p for ps in corpus.values() for p in ps]
     rng = random.Random()
     out = []
+    multiturn = cfg.concurrency_multiturn
     for level in cfg.concurrency_levels:
-        log(f"[concurrency] level {level}: {cfg.concurrency_requests} requests")
+        # Multiturn mode counts conversations, not requests: `level` sessions
+        # converse at once, each advancing its own history sequentially. That
+        # is what an agent fleet does to a prefix cache, and the pressure the
+        # sessions put on each other's cache is part of what gets measured.
+        n_tasks = level if multiturn else cfg.concurrency_requests
+        log(f"[concurrency] level {level}: {n_tasks} "
+            f"{'sessions' if multiturn else 'requests'}")
         sem = asyncio.Semaphore(level)
         recs: list[RunResult] = []
         t0 = time.perf_counter()
 
         async def worker(idx: int):
             async with sem:
-                recs.append(await _one(endpoint, model, flat[idx % len(flat)],
-                                      cfg, rng, api_key))
+                if multiturn:
+                    rs, _ = await run_session(
+                        endpoint, model,
+                        make_session_turns(cfg.cache_seed_tokens, nonce(rng),
+                                           cfg.cache_turns, rng),
+                        cfg, api_key=api_key, prompt_id_prefix=f"c{idx}")
+                    recs.extend(rs)
+                else:
+                    recs.append(await _one(endpoint, model, flat[idx % len(flat)],
+                                          cfg, rng, api_key))
 
-        await asyncio.gather(*(worker(i) for i in range(cfg.concurrency_requests)))
+        await asyncio.gather(*(worker(i) for i in range(n_tasks)))
         wall = time.perf_counter() - t0
         ok = [r for r in recs if r.ok]
         comp = sum((r.completion_tokens or 0) for r in ok)

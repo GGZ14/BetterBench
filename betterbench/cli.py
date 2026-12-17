@@ -17,6 +17,7 @@ from .metrics import paired_compare
 from .html_report import render_html
 from .report import render_ab_markdown, render_markdown, sample_gate
 from .runner import concurrency_sweep, paired_ab, prefill_sweep, single_stream
+from .multiturn import cache_sweep
 from .runs import allocate_run_dir, betterbench_home, RUNS_SUBDIR
 from . import update
 
@@ -90,11 +91,15 @@ def _emit_html(results: dict, out: str, html_out: str | None, disabled: bool) ->
     print(f"    file://{path.resolve()}")
 
 
-# The three measured phases, in the order they run: CLI selector flag -> the
-# Config field that decides whether the phase happens at all.
+# The measured phases, in the order they run: CLI selector flag -> the
+# Config field that decides whether the phase happens at all. `cache` is
+# opt-in in its config field: it deliberately warms the prefix cache, so it
+# runs last (the nonce'd phases must not inherit its prefixes) and never
+# unasked.
 PHASES = {"decode": "run_single_stream",
           "prefill": "run_prefill",
-          "concurrency": "run_concurrency"}
+          "concurrency": "run_concurrency",
+          "cache": "run_cache"}
 
 
 def _phase_overrides(args) -> dict:
@@ -151,12 +156,16 @@ def cmd_run(args):
         "runs_per_category": passes, "warmup": warmup,
         "greedy": args.greedy or None,
         "seed": args.seed, "max_model_len": args.max_model_len,
+        "cache_turns": args.cache_turns, "cache_sessions": args.cache_sessions,
+        "cache_seed_tokens": args.cache_seed_tokens,
+        "cache_reply_max_tokens": args.cache_reply_tokens,
+        "concurrency_multiturn": args.concurrency_multiturn or None,
         **_phase_overrides(args),
     })
     phases = [name for name, field in PHASES.items() if getattr(cfg, field)]
     if not phases:
         sys.exit("every phase is switched off — nothing to measure. Pass "
-                 "--decode, --prefill or --concurrency to pick one.")
+                 "--decode, --prefill, --concurrency or --cache to pick one.")
     # The prefill sweep synthesises its own prompts by depth, so a prefill-only
     # run neither needs a corpus nor should record one it never read.
     needs_corpus = cfg.run_single_stream or cfg.run_concurrency
@@ -194,10 +203,10 @@ def cmd_run(args):
         {c: [p.id for p in ps] for c, ps in corpus.items()})
 
     # Resolve the model's context window: explicit override, else auto-detect.
-    # Used to skip prefill depths that wouldn't fit (avoids HTTP 400s mid-sweep),
-    # so only the prefill sweep is worth an extra /v1/models round trip.
+    # Used to skip prefill depths and cache seeds that wouldn't fit (avoids
+    # HTTP 400s mid-sweep), so only those phases earn the extra round trip.
     max_ctx = cfg.max_model_len
-    if cfg.run_prefill:
+    if cfg.run_prefill or cfg.run_cache:
         max_ctx = max_ctx or get_model_context(args.endpoint, args.model,
                                                 api_key=api_key)
         if max_ctx:
@@ -233,6 +242,12 @@ def cmd_run(args):
         results["concurrency"] = asyncio.run(
             concurrency_sweep(args.endpoint, args.model, corpus, cfg,
                               api_key=api_key))
+    # Last: unlike the nonce'd phases, this one deliberately warms the server's
+    # prefix cache, and it must not leave that warmth on anyone else's numbers.
+    if cfg.run_cache:
+        results["cache"] = asyncio.run(
+            cache_sweep(args.endpoint, args.model, cfg, max_ctx=max_ctx,
+                        api_key=api_key))
 
     # Persist which percentiles are under-sampled, so the report's footnote is
     # a recorded fact rather than a claim recomputed at render time.
@@ -356,7 +371,8 @@ def main(argv=None):
     # `--prefill` is the whole command for "just re-measure prompt processing".
     phase = r.add_argument_group(
         "phase selection",
-        "By default all three phases run. Name one or more to run only those.")
+        "By default the decode, prefill and concurrency phases run. Name one "
+        "or more to run only those; --cache adds the opt-in prefix-cache sweep.")
     phase.add_argument("--decode", dest="only", action="append_const", const="decode",
                        help="single-stream (batch = 1) decode only")
     phase.add_argument("--prefill", dest="only", action="append_const", const="prefill",
@@ -364,8 +380,27 @@ def main(argv=None):
                             "(needs no corpus)")
     phase.add_argument("--concurrency", dest="only", action="append_const",
                        const="concurrency", help="concurrency sweep only")
+    phase.add_argument("--cache", dest="only", action="append_const",
+                       const="cache", help="multi-turn prefix-cache sweep only "
+                       "(needs no corpus; runs the phases named, cache last)")
     r.add_argument("--no-concurrency", action="store_true", help="skip the concurrency sweep")
     r.add_argument("--no-prefill", action="store_true", help="skip the prompt-processing sweep")
+    r.add_argument("--cache-sessions", type=_positive_int, metavar="N",
+                   help=f"conversations in the prefix-cache sweep "
+                        f"(default {Config().cache_sessions})")
+    r.add_argument("--cache-turns", type=_positive_int, metavar="N",
+                   help=f"turns per conversation, the cold seed included "
+                        f"(default {Config().cache_turns})")
+    r.add_argument("--cache-seed-tokens", type=_positive_int, metavar="N",
+                   help=f"context the follow-ups replay every turn, in tokens "
+                        f"(default {Config().cache_seed_tokens})")
+    r.add_argument("--cache-reply-tokens", type=_positive_int, metavar="N",
+                   help=f"max_tokens per assistant turn (default {Config().cache_reply_max_tokens}; "
+                        f"~512 models agent-length replies instead of quick acks)")
+    r.add_argument("--concurrency-multiturn", action="store_true",
+                   help="run the concurrency sweep as simultaneous multi-turn "
+                        "conversations — one session per level slot — instead "
+                        "of single-shot requests")
     r.add_argument("--max-model-len", type=int,
                    help="model context window in tokens; overrides auto-detection. "
                         "Prefill depths that don't fit are skipped instead of erroring.")
