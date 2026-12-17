@@ -147,7 +147,11 @@ def test_cache_phase_runs_only_itself_and_the_mock_cache_shows(server, tmp_path)
                for t in sess)             # history only grows the prefix
     md = render_markdown(res)
     assert "Multi-turn prefix cache" in md
-    assert "Multi-turn prefix cache" in render_html(res)
+    page = render_html(res)
+    assert "Multi-turn prefix cache" in page
+    # The guess at a chart: TTFT by turn, cold turn 1 against replayed turns.
+    assert 'id="cb-cache"' in page and "Time to first token by turn" in page
+    assert '"ttft50"' in page and '"turns": [1, 2, 3]' in page
     # No transcript landed in the file, and no cache warning for by-design hits.
     text = json.dumps(res)
     assert '"text"' not in text

@@ -283,11 +283,15 @@ def cache_rows(results: dict) -> list[dict]:
         tt = summarize([t["ttft_ms"] for t in ts if t.get("ttft_ms")])
         nc = summarize([t["noncached_tps"] for t in ts if t.get("noncached_tps")],
                        rate_like=True)
+        ttfts = [t["ttft_ms"] for t in ts if t.get("ttft_ms")]
         rows.append({
             "turn": turn + 1, "n": len(ts),
             "prompt_med": pt.median, "cached_med": ct.median if ct.n else None,
             "hit_med": hit.median if hit.n else None, "reported": ct.n > 0,
-            "ttft_p50": tt.median, "noncached_med": nc.median if nc.n else None,
+            "ttft_p50": tt.median,
+            "ttft_lo": min(ttfts) if ttfts else None,
+            "ttft_hi": max(ttfts) if ttfts else None,
+            "noncached_med": nc.median if nc.n else None,
         })
     return rows
 

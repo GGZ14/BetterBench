@@ -457,6 +457,18 @@ def render_sections(results: dict) -> dict:
             "t50": [_num(p["ttft_p50"]) for p in live_pre],
             "passes": [_clean(p) for p in live_pp],
         },
+        "mt": {
+            "turns": [r["turn"] for r in mtrows],
+            "n": [r["n"] for r in mtrows],
+            "prompt": [_num(r["prompt_med"]) for r in mtrows],
+            "cached": [_num(r["cached_med"]) for r in mtrows],
+            "hit": [_num(r["hit_med"]) for r in mtrows],
+            "ttft50": [_num(r["ttft_p50"]) for r in mtrows],
+            "ttftLo": [_num(r["ttft_lo"]) for r in mtrows],
+            "ttftHi": [_num(r["ttft_hi"]) for r in mtrows],
+            "noncached": [_num(r["noncached_med"]) for r in mtrows],
+            "reported": any(r["reported"] for r in mtrows),
+        },
     }
 
     figs = []
@@ -499,6 +511,28 @@ def render_sections(results: dict) -> dict:
             "Prompt tokens divided by time to first token at each input length.",
             legend=[("median", "var(--s1)", "line"), ("1% low → 99% high", "var(--s1-band)")],
             note=note, wide=True))
+    if len(mtrows) > 1 and any(r["ttft_p50"] is not None for r in mtrows):
+        # TTFT by turn is the one-line story of a prefix cache: turn 1 pays
+        # the full prefill, later turns replay it — but only when the server
+        # reports cached_tokens can the tooltip attribute the drop to reuse
+        # rather than, say, a warm kernel or a shorter prompt.
+        note = ""
+        if not data["mt"]["reported"]:
+            note = ("This server does not report <code>cached_tokens</code>; "
+                    "reuse is inferred from the TTFT drop after turn 1.")
+        stopped = [s for s in (results.get("cache") or {}).get("sessions", [])
+                   if s.get("stopped")]
+        if stopped:
+            note += (f" {len(stopped)} conversation(s) ended early "
+                     f"({stopped[0]['stopped']}).")
+        figs.append(_figure(
+            "cb-cache", "Time to first token by turn",
+            "Turn 1 is the cold seed; every later turn replays the full "
+            "history, replies included. The drop after turn 1 is the prefix "
+            "cache paying off — growing prompts that stop costing time.",
+            legend=[("median", "var(--s1)", "line"),
+                    ("session range", "var(--s1-band)")],
+            note=note.strip(), wide=True))
     figures = ""
     if figs:
         figures = '  <section class="charts">\n' + "\n".join(figs) + "\n  </section>"
@@ -1177,6 +1211,22 @@ if (D.pre.depths.length > 1) {
                   row(null, "1% low", fmt(Q.low[i], 1)) + sep +
                   row(null, "samples", QP[i] ? QP[i].length : "—") +
                   row(null, "TTFT p50", fmt(Q.t50[i], 0) + " ms")
+  }));
+}
+if (D.mt.turns.length > 1) {
+  const MT = D.mt;
+  mount("cb-cache", (b, W) => lines(b, W, {
+    id: "cache", aria: "Median time to first token by conversation turn, cold first turn then replayed turns.", height: 290,
+    x: MT.turns.map(String), xTitle: "TURN", yTitle: "TTFT (MS)",
+    series: [{ name: "median", v: MT.ttft50, color: "var(--s1)" }],
+    band: { lo: MT.ttftLo, hi: MT.ttftHi, fill: "var(--s1-band)" },
+    endFmt: v => fmt(v, v < 100 ? 1 : 0),
+    tipHead: i => "Turn " + MT.turns[i] + " · " + fmt(MT.prompt[i], 0) + " prompt tok · " + MT.n[i] + " sessions",
+    tipBody: i => row(null, "TTFT p50", fmt(MT.ttft50[i], 1) + " ms") +
+                  row(null, "session range", fmt(MT.ttftLo[i], 1) + " – " + fmt(MT.ttftHi[i], 1) + " ms") + sep +
+                  row(null, "cached tok (med)", MT.reported ? fmt(MT.cached[i], 0) : "—") +
+                  row(null, "hit", MT.reported && has(MT.hit[i]) ? fmt(MT.hit[i] * 100, 0) + "%" : "—") +
+                  row(null, "noncached PP t/s", fmt(MT.noncached[i], 0))
   }));
 }
 """
