@@ -157,6 +157,10 @@ def test_cache_phase_runs_only_itself_and_the_mock_cache_shows(server, tmp_path)
     assert "offFirst" in page and "axis: 2" in page and "yTitle2" in page
     # ...and the prompt-composition stack (cached vs newly prefilled).
     assert 'id="cb-cache-stack"' in page and "Prompt composition by turn" in page
+    # The two cache charts sit side by side (neither spans the full row) when
+    # the server reports cached_tokens and both figures exist; the stack is
+    # classed `pair` so the odd-last-child full-width rule can't strand it.
+    assert 'class="wide"' not in page and 'class="pair"' in page
     # No transcript landed in the file, and no cache warning for by-design hits.
     text = json.dumps(res)
     assert '"text"' not in text

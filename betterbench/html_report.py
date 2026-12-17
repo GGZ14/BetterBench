@@ -208,7 +208,7 @@ _KEYS = {
 }
 
 
-def _figure(fid, title, desc, legend=(), note="", wide=False) -> str:
+def _figure(fid, title, desc, legend=(), note="", wide=False, pair=False) -> str:
     """A chart card. `legend` items are ``(name, color)`` or
     ``(name, color, kind)`` with kind one of swatch / line / tick / range."""
     # Every card emits all four rows (caption, legend, plot, note), empty or not,
@@ -221,7 +221,8 @@ def _figure(fid, title, desc, legend=(), note="", wide=False) -> str:
             for it in legend)
         leg = f'<div class="legend">{items}</div>'
     nt = f'<p class="note">{note}</p>' if note else '<p class="note"></p>'
-    cls = ' class="wide"' if wide else ""
+    classes = (["wide"] if wide else []) + (["pair"] if pair else [])
+    cls = f' class="{" ".join(classes)}"' if classes else ""
     return f"""  <figure{cls}>
     <figcaption>
       <span class="t">{_esc(title)}</span>
@@ -572,7 +573,9 @@ def render_sections(results: dict) -> dict:
             legend=[("median TTFT", "var(--s1)", "line"),
                     ("session range", "var(--s1-band)"),
                     ("cache hit %", "var(--s2)", "line")],
-            note=note, wide=True))
+            # Side by side with the composition stack below when both exist;
+            # alone (unreported cache), keep the full row.
+            note=note, wide=not data["mt"]["reported"]))
         if data["mt"]["reported"]:
             # The same turns as token composition: turn 1 is all fresh
             # prefill, later turns are reuse plus only the new tail — the
@@ -585,7 +588,7 @@ def render_sections(results: dict) -> dict:
                 "is all new; the bar then grows by roughly the new segment.",
                 legend=[("cached (reused)", "var(--s1-band)"),
                         ("newly prefilled", "var(--s2)")],
-                wide=True))
+                pair=True))
     figures = ""
     if figs:
         figures = '  <section class="charts">\n' + "\n".join(figs) + "\n  </section>"
@@ -737,6 +740,9 @@ PAGE_CSS = r"""  :root {
   .charts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
   .charts > figure.wide,
   .charts > figure:last-child:nth-child(odd) { grid-column:1 / -1; }
+  /* A paired figure (the composition stack beside the cache chart) keeps its
+     half-row even as the odd last child, instead of spanning full width. */
+  .charts > figure.pair:last-child { grid-column:auto; }
   @supports (grid-template-rows: subgrid) {
     .charts { row-gap:0; }
     .charts > figure { display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:subgrid; grid-row:span 4;
