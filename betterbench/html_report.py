@@ -549,7 +549,7 @@ def render_sections(results: dict) -> dict:
                 "Each bar is one turn's prompt, split into tokens reused "
                 "from the prefix cache and tokens newly prefilled. Turn 1 "
                 "is all new; the bar then grows by roughly the new segment.",
-                legend=[("cached (reused)", "var(--s1)"),
+                legend=[("cached (reused)", "var(--s1-band)"),
                         ("newly prefilled", "var(--s2)")],
                 wide=True))
     figures = ""
@@ -1067,7 +1067,7 @@ function stacks(b, W, o) {
     const c = has(r.cached) ? r.cached : 0;
     if (has(r.prompt)) {
       if (c > 0) svg.appendChild(el("rect", { x: X(0), y: cy,
-        width: Math.max(2, X(c) - X(0)), height: BH, rx: 1.5, fill: "var(--s1)" }));
+        width: Math.max(2, X(c) - X(0)), height: BH, rx: 1.5, fill: "var(--s1-band)" }));
       if (r.prompt - c > 0) svg.appendChild(el("rect", { x: X(c), y: cy,
         width: Math.max(2, X(r.prompt) - X(c)), height: BH, rx: 1.5, fill: "var(--s2)" }));
     }
