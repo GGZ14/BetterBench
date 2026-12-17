@@ -155,6 +155,8 @@ def test_cache_phase_runs_only_itself_and_the_mock_cache_shows(server, tmp_path)
     assert "Time to first token and cache hit rate by turn" in page
     assert '"ttft50"' in page and '"turns": [1, 2, 3]' in page
     assert "offFirst" in page and "axis: 2" in page and "yTitle2" in page
+    # ...and the prompt-composition stack (cached vs newly prefilled).
+    assert 'id="cb-cache-stack"' in page and "Prompt composition by turn" in page
     # No transcript landed in the file, and no cache warning for by-design hits.
     text = json.dumps(res)
     assert '"text"' not in text

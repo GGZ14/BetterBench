@@ -539,6 +539,19 @@ def render_sections(results: dict) -> dict:
                     ("session range", "var(--s1-band)"),
                     ("cache hit %", "var(--s2)", "line")],
             note=note, wide=True))
+        if data["mt"]["reported"]:
+            # The same turns as token composition: turn 1 is all fresh
+            # prefill, later turns are reuse plus only the new tail — the
+            # segment the warm TTFT actually pays for. Only meaningful when
+            # the server reports cached_tokens.
+            figs.append(_figure(
+                "cb-cache-stack", "Prompt composition by turn",
+                "Each bar is one turn's prompt, split into tokens reused "
+                "from the prefix cache and tokens newly prefilled. Turn 1 "
+                "is all new; the bar then grows by roughly the new segment.",
+                legend=[("cached (reused)", "var(--s1)"),
+                        ("newly prefilled", "var(--s2)")],
+                wide=True))
     figures = ""
     if figs:
         figures = '  <section class="charts">\n' + "\n".join(figs) + "\n  </section>"
@@ -1020,6 +1033,59 @@ function rows(b, W, o) {
   return svg;
 }
 
+/* --- stacked bar per row: a reused (cached) segment + a freshly prefilled
+       segment, prompt total at the right --- */
+function stacks(b, W, o) {
+  const R = o.rows, n = R.length;
+  const BH = 12, PADY = 6, RH = Math.max(o.rowH || 0, PADY * 2 + BH);
+  const labW = Math.ceil(Math.min(W * 0.4,
+    Math.max(...R.map(r => textW(r.label, FONT.lab)))) + 16);
+  const valW = Math.ceil(Math.max(textW(o.unit || "", FONT.tick),
+    ...R.map(r => textW(r.val, FONT.val)))) + 20;
+  const M = { t: 22, r: valW, b: 22, l: labW };
+  const iw = Math.max(40, W - M.l - M.r), plotB = M.t + n * RH;
+  const H = plotB + M.b;
+  const sc = scale(0, o.max, iw < 280 ? 3 : 6);
+  const X = v => M.l + (iw * (v - sc.min)) / (sc.max - sc.min);
+  const svg = el("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img",
+                          "aria-label": o.aria });
+  const hb = el("rect", { class: "hoverband", x: 0, width: W, height: RH, rx: 6, opacity: 0 });
+  svg.appendChild(hb);
+  sc.ticks.forEach(t => {
+    svg.appendChild(el("line", { x1: X(t), x2: X(t), y1: M.t - 4, y2: plotB,
+                                 class: t === sc.min ? "baseline" : "gridline" }));
+    svg.appendChild(el("text", { x: X(t), y: plotB + 17, class: "tick", "text-anchor": "middle" },
+                       depthLabel(t)));
+  });
+  if (o.unit) svg.appendChild(el("text", { x: W - 2, y: M.t - 10, class: "axtitle",
+                                           "text-anchor": "end" }, o.unit.toUpperCase()));
+  const hits = [];
+  R.forEach((r, i) => {
+    const y0 = M.t + i * RH, cy = y0 + PADY;
+    svg.appendChild(el("text", { x: M.l - 12, y: cy + BH / 2 + 4.5, class: "lab",
+                                 "text-anchor": "end" }, r.label));
+    const c = has(r.cached) ? r.cached : 0;
+    if (has(r.prompt)) {
+      if (c > 0) svg.appendChild(el("rect", { x: X(0), y: cy,
+        width: Math.max(2, X(c) - X(0)), height: BH, rx: 1.5, fill: "var(--s1)" }));
+      if (r.prompt - c > 0) svg.appendChild(el("rect", { x: X(c), y: cy,
+        width: Math.max(2, X(r.prompt) - X(c)), height: BH, rx: 1.5, fill: "var(--s2)" }));
+    }
+    svg.appendChild(el("text", { x: W - 2, y: cy + BH / 2 + 4, "text-anchor": "end",
+                                 class: "val" }, r.val));
+    const hit = el("rect", { x: 0, y: y0, width: W, height: RH, fill: "transparent" });
+    hit.style.cursor = "crosshair";
+    hit.addEventListener("pointerenter", () => {
+      hb.setAttribute("y", y0); hb.setAttribute("opacity", 1);
+      showTip(b, Math.min(X(has(r.prompt) ? r.prompt : sc.min), M.l + iw), y0 + RH / 2, r.tip);
+    });
+    hit.addEventListener("pointerleave", () => { hb.setAttribute("opacity", 0); hideTip(b); });
+    hits.push(hit);
+  });
+  hits.forEach(h => svg.appendChild(h));
+  return svg;
+}
+
 /* --- line chart: zero-based, optional band, washed area for a lone series,
        end labels, crosshair --- */
 function lines(b, W, o) {
@@ -1263,6 +1329,23 @@ if (D.mt.turns.length > 1) {
                   row(null, "cached tok (med)", MT.reported ? fmt(MT.cached[i], 0) : "—") +
                   row(null, "hit", MT.reported && has(MT.hit[i]) ? fmt(MT.hit[i] * 100, 0) + "%" : "—") +
                   row(null, "noncached PP t/s", fmt(MT.noncached[i], 0))
+  }));
+}
+if (D.mt.turns.length > 1 && D.mt.reported) {
+  const MT = D.mt;
+  mount("cb-cache-stack", (b, W) => stacks(b, W, {
+    aria: "Prompt tokens per turn, split cached and newly prefilled.",
+    unit: "tokens", max: maxOf([MT.prompt]),
+    rows: MT.turns.map((t, i) => ({
+      label: String(t), cached: MT.cached[i], prompt: MT.prompt[i],
+      val: fmt(MT.prompt[i], 0),
+      tip: `<div class="th">Turn ${t}</div>` +
+        row(null, "prompt tokens", fmt(MT.prompt[i], 0)) + sep +
+        row("var(--s1)", "cached", fmt(MT.cached[i], 0)) +
+        row("var(--s2)", "new", has(MT.prompt[i]) && has(MT.cached[i])
+          ? fmt(MT.prompt[i] - MT.cached[i], 0) : "—") +
+        row(null, "hit", has(MT.hit[i]) ? fmt(MT.hit[i] * 100, 0) + "%" : "—") +
+        row(null, "TTFT p50", fmt(MT.ttft50[i], 1) + " ms") }))
   }));
 }
 """
