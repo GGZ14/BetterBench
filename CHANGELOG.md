@@ -1,5 +1,18 @@
 # Changelog
 
+## 26.12.2.1
+
+### Removed
+
+- **Hardware detection.** BetterBench no longer records the local CPU, GPU
+  or memory, and reports no longer show a hardware row. Most users run
+  BetterBench on a different machine from the inference server, so those
+  details described the client rather than the server. Record server
+  hardware with `--note`, for example `--note server_gpu="2 × H100"`.
+  Hardware stored in older results is ignored, and the pair page no longer
+  compares GPU labels. The report header now labels the machine name as
+  "Run from" instead of "Benchmark host".
+
 ## 26.12.1.1
 
 ### Redesigned benchmark reports

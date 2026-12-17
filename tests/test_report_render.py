@@ -103,7 +103,6 @@ def _wide_results():
         "env": {
             "model": "fixture-model", "endpoint": "http://127.0.0.1:0/v1",
             "host": "fixture-host", "timestamp": "2025-01-01T00:00:00",
-            "gpu": {"nvidia_smi": "NVIDIA Fixture Card"},
             "max_model_len": 8192,
             "corpus_hash": "abcdef0123",
             "notes": {"kernel": "fixture"},
@@ -180,39 +179,21 @@ def test_cards_always_emit_four_rows_for_the_subgrid():
     assert '<figure class="wide">' in _figure("x", "t", "d", wide=True)
 
 
-def test_hardware_is_recorded_escaped_and_grouped():
-    run = _results(1)
-    run["env"] = {"cpu": {"model": "X & Y", "logical_cpus": 16},
-                  "memory_bytes": 24 * 2**30,
-                  "gpu": {"nvidia_smi": ["A <B>, 555, 900 MHz, 40, 50 W"] * 2}}
-    html = render_html(run)
-    assert "X &amp; Y · 16 logical CPUs" in html
-    assert "2 × A &lt;B&gt;" in html and "900 MHz" not in html
-    assert html.index("24 GiB") < html.index('class="tiles"')
-    assert "24 GiB" in render_markdown(run)
-
-
-def test_saved_report_does_not_fill_in_missing_hardware():
-    run = _results(1)
-    assert render_html(run).count("Not recorded") == 3
-    run["env"]["gpu"] = {"rocm_smi_productname": ["device,Card series", "card0,AMD MI300X"]}
-    html = render_html(run)
-    assert "AMD MI300X" in html and "Card series" not in html
-    assert html.count("Not recorded") == 2
-
-
-def test_host_capture_without_vendor_tools(monkeypatch):
+def test_fingerprint_records_no_local_hardware():
+    """The client usually isn't the server, so local hardware is never captured."""
     from betterbench import env
-    monkeypatch.setattr(env.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(env.shutil, "which", lambda _: None)
-    monkeypatch.setattr(env.os, "cpu_count", lambda: 12)
-    replies = {"machdep.cpu.brand_string": "Apple M4 Pro", "hw.memsize": str(24 * 2**30),
-               "-json": '{"SPDisplaysDataType":[{"sppci_model":"Apple M4 Pro"}]}'}
-    monkeypatch.setattr(env, "_run", lambda cmd: replies.get(cmd[-1]))
     fp = env.fingerprint("remote", "model")
-    assert fp["cpu"] == {"model": "Apple M4 Pro", "logical_cpus": 12}
-    assert fp["gpu"]["models"] == ["Apple M4 Pro"]
-    assert fp["memory_bytes"] == 24 * 2**30
+    assert not {"cpu", "gpu", "memory_bytes"} & set(fp)
+
+
+def test_report_ignores_hardware_in_old_results():
+    run = _results(1)
+    run["env"] = {"cpu": {"model": "Old CPU", "logical_cpus": 16},
+                  "memory_bytes": 24 * 2**30,
+                  "gpu": {"nvidia_smi": ["Old GPU, 555, 900 MHz, 40, 50 W"]}}
+    html, md = render_html(run), render_markdown(run)
+    for text in ("Old CPU", "Old GPU", "24 GiB", "Not recorded"):
+        assert text not in html and text not in md
 
 
 def test_report_summary_uses_peak_load_and_escapes_category_names():

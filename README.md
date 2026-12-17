@@ -14,7 +14,7 @@ summarization and chat. Compare two servers with a paired A/B test, or open the
 **[Explore the Qwen4 report](https://htmlpreview.github.io/?https://github.com/GGZ14/BetterBench/blob/main/docs/example-report.html)** · [Read the charts](#the-html-report) · [Quickstart](#quickstart)
 
 The screenshots show a five-pass Qwen4 smoke test recorded with BetterBench 0.6.1
-and rendered with 26.12.1.1. The original run did not record hardware details.
+and rendered with 26.12.1.1.
 
 ## Install
 
@@ -110,7 +110,7 @@ The orange banner is always on, for a reason: cross-file comparisons are
 **unpaired in time**, so drift between the two runs — thermal, cache-
 warmth, minutes or days apart — is indistinguishable from the change under
 test. For a verdict: run `betterbench ab`. The mismatch chips next to the
-banner — corpus version, sampling, host, GPU — flag which of the deltas
+banner — corpus version, sampling, host, `--note` values — flag which of the deltas
 not to trust (a corpus-version mismatch means the prompts differed, so
 every Δ in that page is apples-to-oranges); a phase missing on one side
 shows as "not measured", never as zero.
@@ -225,9 +225,9 @@ The report includes its charts, styles and data in one file.
 
 **[Open the interactive Qwen4 example](https://htmlpreview.github.io/?https://github.com/GGZ14/BetterBench/blob/main/docs/example-report.html)** · [View the HTML source](docs/example-report.html)
 
-The header shows the model, run settings and available CPU, GPU and memory details
-for the machine running BetterBench. If you benchmark a remote endpoint, add a
-note such as `--note server_gpu="2 × H100"` to record the server hardware.
+The header shows the model and run settings. BetterBench does not detect hardware,
+because it usually runs on a different machine from the inference server. To record
+the server hardware, add a note such as `--note server_gpu="2 × H100"`.
 Re-rendering preserves the original run metadata.
 
 When enough measurements are available, the summary highlights the fastest

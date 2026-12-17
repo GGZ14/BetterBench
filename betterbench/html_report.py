@@ -17,7 +17,7 @@ from datetime import datetime
 
 from . import __version__
 from .report import (PHASE_SECTIONS, cache_hits, combined_score, concurrency_rows,
-                     hardware_summary, has_reasoning_evidence, phases_present, prefill_rows,
+                     has_reasoning_evidence, phases_present, prefill_rows,
                      reasoning_rows, report_is_batched, sample_gate,
                      single_rows, truncation_summary)
 
@@ -66,26 +66,6 @@ def _pretty_ts(raw: str) -> str:
 # --------------------------------------------------------------------------- #
 # Page sections
 # --------------------------------------------------------------------------- #
-_HARDWARE_ICONS = {
-    "CPU": "M5 5h14v14H5z M9 9h6v6H9z M8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3"
-           "M2 8h3m-3 4h3m-3 4h3M19 8h3m-3 4h3m-3 4h3",
-    "GPU": "M2 4v16M2 6h20v11H2m5 0v2h9v-2M11 11.5a3 3 0 1 1-6 0 3 3 0 1 1 6 0"
-           "M19 11.5a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
-    "Memory": "M2 6h20v12H2z M2 15h20M6 9v3m4-3v3m4-3v3m4-3v3M6 15v3m4-3v3m4-3v3m4-3v3",
-}
-
-
-def _hardware(env) -> str:
-    items = []
-    for label, value in hardware_summary(env).items():
-        detail = _esc(value) if value else '<span class="missing">Not recorded</span>'
-        items.append(f"""<div>
-          <dt><svg viewBox="0 0 24 24" aria-hidden="true"><path d="{_HARDWARE_ICONS[label]}"/></svg>{label}</dt>
-          <dd>{detail}</dd>
-        </div>""")
-    return '<dl class="hardware" aria-label="Benchmark host hardware">' + "".join(items) + "</dl>"
-
-
 def _header(results, cfg, env, data=None) -> str:
     sampling = "greedy" if cfg.get("greedy") else f"temp {cfg.get('temperature')}"
     cache = "cold prefix cache (nonce)" if cfg.get("unique_nonce") else "warm prefix cache"
@@ -118,7 +98,7 @@ def _header(results, cfg, env, data=None) -> str:
           <svg viewBox="0 0 32 24" aria-hidden="true"><path d="M0 21 4 11H10L6 21ZM9 21 15 6H21L15 21ZM18 21 26 1H32L24 21Z"/></svg>
           BetterBench <small>v{_esc(results.get("betterbench_version") or __version__)}</small>
         </div>
-        <div class="origin"><span>Benchmark host · {_esc(env.get("host") or "Unknown")}</span>{date}</div>
+        <div class="origin"><span>Run from · {_esc(env.get("host") or "Unknown")}</span>{date}</div>
         <button hidden id="theme" type="button" aria-label="Switch to light mode">
           <svg aria-hidden="true" viewBox="0 0 24 24">
             <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
@@ -127,7 +107,6 @@ def _header(results, cfg, env, data=None) -> str:
         </button>
       </div>
       <h1>{_esc(env.get("model", "Benchmark run"))}</h1>
-      {_hardware(env)}
     <div class="runbar">{"".join(chips)}</div>
     {_finding(data) if data else ""}
   </header>"""
@@ -605,7 +584,7 @@ PAGE_CSS = r"""  :root {
          margin:0; padding:22px 3vw 56px; -webkit-font-smoothing:antialiased; }
   .wrap { max-width:1320px; margin:auto; display:flex; flex-direction:column; gap:14px; }
   header { overflow-wrap:anywhere; }
-  .identity, .brand, .origin, .runbar, .hardware, .hardware > div, .hardware dt {
+  .identity, .brand, .origin, .runbar {
     display:flex; align-items:center; flex-wrap:wrap; }
   .identity { gap:10px; padding-bottom:14px; border-bottom:1px solid var(--border); }
   .brand { gap:8px; font:700 18px/1.2 var(--display); letter-spacing:-.03em; }
@@ -622,14 +601,6 @@ PAGE_CSS = r"""  :root {
   [data-theme="light"] #theme .moon { display:block; }
   h1 { font:700 clamp(26px,3vw,38px)/1.17 var(--sans); letter-spacing:-.03em;
        margin:19px 0 10px; text-wrap:balance; }
-  .hardware { margin:0; gap:7px 0; font-size:14px; }
-  .hardware > div { gap:6px; margin-right:18px; }
-  .hardware > div + div { padding-left:18px; border-left:1px solid var(--axis); }
-  .hardware dt { gap:7px; font-size:12px; color:var(--muted); font-weight:500; }
-  .hardware svg { width:18px; height:18px; stroke:var(--ink-2); fill:none;
-                  stroke-width:1.6; stroke-linejoin:round; stroke-linecap:round; }
-  .hardware dd { margin:0; font-weight:550; }
-  .missing { color:var(--muted); font-weight:400; }
   .runbar { gap:5px 16px; margin-top:10px; }
   .chip { font-size:12px; color:var(--muted); display:inline-flex; align-items:center;
           gap:6px; max-width:100%; }
@@ -641,9 +612,6 @@ PAGE_CSS = r"""  :root {
   @media (max-width:800px) {
     .origin { order:3; width:100%; font-size:11px; }
     #theme { margin-left:auto; }
-    .hardware { display:grid; }
-    .hardware > div, .hardware > div + div { display:grid; grid-template-columns:84px 1fr;
-                                             border:0; padding:0; margin:0; }
     .runbar { gap:4px 12px; }
     .finding { font-size:14px; }
   }

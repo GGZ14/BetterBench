@@ -33,7 +33,7 @@
          margin:0; padding:22px 3vw 56px; -webkit-font-smoothing:antialiased; }
   .wrap { max-width:1320px; margin:auto; display:flex; flex-direction:column; gap:14px; }
   header { overflow-wrap:anywhere; }
-  .identity, .brand, .origin, .runbar, .hardware, .hardware > div, .hardware dt {
+  .identity, .brand, .origin, .runbar {
     display:flex; align-items:center; flex-wrap:wrap; }
   .identity { gap:10px; padding-bottom:14px; border-bottom:1px solid var(--border); }
   .brand { gap:8px; font:700 18px/1.2 var(--display); letter-spacing:-.03em; }
@@ -50,14 +50,6 @@
   [data-theme="light"] #theme .moon { display:block; }
   h1 { font:700 clamp(26px,3vw,38px)/1.17 var(--sans); letter-spacing:-.03em;
        margin:19px 0 10px; text-wrap:balance; }
-  .hardware { margin:0; gap:7px 0; font-size:14px; }
-  .hardware > div { gap:6px; margin-right:18px; }
-  .hardware > div + div { padding-left:18px; border-left:1px solid var(--axis); }
-  .hardware dt { gap:7px; font-size:12px; color:var(--muted); font-weight:500; }
-  .hardware svg { width:18px; height:18px; stroke:var(--ink-2); fill:none;
-                  stroke-width:1.6; stroke-linejoin:round; stroke-linecap:round; }
-  .hardware dd { margin:0; font-weight:550; }
-  .missing { color:var(--muted); font-weight:400; }
   .runbar { gap:5px 16px; margin-top:10px; }
   .chip { font-size:12px; color:var(--muted); display:inline-flex; align-items:center;
           gap:6px; max-width:100%; }
@@ -69,9 +61,6 @@
   @media (max-width:800px) {
     .origin { order:3; width:100%; font-size:11px; }
     #theme { margin-left:auto; }
-    .hardware { display:grid; }
-    .hardware > div, .hardware > div + div { display:grid; grid-template-columns:84px 1fr;
-                                             border:0; padding:0; margin:0; }
     .runbar { gap:4px 12px; }
     .finding { font-size:14px; }
   }
@@ -217,7 +206,7 @@
           <svg viewBox="0 0 32 24" aria-hidden="true"><path d="M0 21 4 11H10L6 21ZM9 21 15 6H21L15 21ZM18 21 26 1H32L24 21Z"/></svg>
           BetterBench <small>v0.6.1</small>
         </div>
-        <div class="origin"><span>Benchmark host · localhost.localdomain</span><span class="date">12 Dec 2026 · 13:21</span></div>
+        <div class="origin"><span>Run from · localhost.localdomain</span><span class="date">12 Dec 2026 · 13:21</span></div>
         <button hidden id="theme" type="button" aria-label="Switch to light mode">
           <svg aria-hidden="true" viewBox="0 0 24 24">
             <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
@@ -226,16 +215,6 @@
         </button>
       </div>
       <h1>Qwen4-35B-A3B-FITQ-SaberOpt</h1>
-      <dl class="hardware" aria-label="Benchmark host hardware"><div>
-          <dt><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v14H5z M9 9h6v6H9z M8 2v3m4-3v3m4-3v3M8 19v3m4-3v3m4-3v3M2 8h3m-3 4h3m-3 4h3M19 8h3m-3 4h3m-3 4h3"/></svg>CPU</dt>
-          <dd><span class="missing">Not recorded</span></dd>
-        </div><div>
-          <dt><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4v16M2 6h20v11H2m5 0v2h9v-2M11 11.5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M19 11.5a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg>GPU</dt>
-          <dd><span class="missing">Not recorded</span></dd>
-        </div><div>
-          <dt><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h20v12H2z M2 15h20M6 9v3m4-3v3m4-3v3m4-3v3M6 15v3m4-3v3m4-3v3m4-3v3"/></svg>Memory</dt>
-          <dd><span class="missing">Not recorded</span></dd>
-        </div></dl>
     <div class="runbar"><span class="chip"><code>http://127.0.0.1:18099/v1</code></span><span class="chip">corpus v1.0</span><span class="chip">5 passes/cat</span><span class="chip">temp 0.7</span><span class="chip">cold prefix cache (nonce)</span><span class="chip">1,048,576 tok context</span></div>
     <p class="finding"><strong>Math</strong> had the fastest median decode rate at <strong>519.8 tok/s</strong>. Total throughput peaked at <strong>861.9 tok/s</strong> with <strong>8</strong> concurrent requests.</p>
   </header>

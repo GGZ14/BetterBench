@@ -83,7 +83,7 @@ def test_mismatch_chips_flags_corpus_sampling_host_notes(tmp_path):
     assert "corpus v1.0 vs v1.1" in chips
     assert "greedy vs temp 0.7" in chips
     assert "node-a vs node-b" in chips
-    assert "NVIDIA A100 vs NVIDIA H100" in chips       # GPU-label family
+    assert not any("NVIDIA" in c for c in chips)       # hardware is not compared
     assert any(c.startswith("driver:") for c in chips)  # a note value differs
     assert any(c.startswith("rdma:") for c in chips)   # a note on one side only
 

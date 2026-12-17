@@ -170,13 +170,13 @@ medians" with a pointer to `betterbench ab`. (The terminal form shows only the
 per-category decode table — medians, Δ%, the same 95% paired-t CI, and verdict —
 with an "unpaired in time; prefer `betterbench ab`" footer.)
 
-**The mismatch chips.** The chips row (corpus version, sampling, host, GPU, and any differing
+**The mismatch chips.** The chips row (corpus version, sampling, host, and any differing
 `--note` value) **flags, it does not block** — the page still renders, because the user
 judges comparability with all the evidence on screen that the chips then narrate. A
 corpus-version mismatch means the *prompts differed*: the combined decode Δ and the
 category Δs are apples-to-oranges even when the medians look close, and the drift caveat
 above applies on top. Same for a sampling mismatch (greedy vs temperature changes output
-length, which moves aggregate t/s independent of the server) or a GPU mismatch. When the
+length, which moves aggregate t/s independent of the server) or a differing hardware `--note`. When the
 chips row is empty, the page is a like-for-like comparison — but still cross-run, so the
 banner stands.
 
@@ -194,5 +194,5 @@ wearing a percentile's label.
 
 ## Reproducibility
 Each `results.json` embeds: BetterBench + corpus version, sampling params, the endpoint/model,
-host/OS, best-effort GPU/driver info, and a content hash of the exact prompts used. Results are
+client host/OS, any `--note` metadata (use it for server GPU/driver), and a content hash of the exact prompts used. Results are
 only comparable within a `corpus_version`.

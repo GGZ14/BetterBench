@@ -25,7 +25,7 @@ import numpy as np
 
 from .html_report import _pretty_ts
 from .metrics import paired_compare
-from .report import (_gpu_models, combined_score, concurrency_rows, phases_present,
+from .report import (combined_score, concurrency_rows, phases_present,
                      prefill_rows, report_is_batched, single_rows)
 
 
@@ -64,32 +64,6 @@ def list_runs(runs_dir: Path) -> tuple[list[RunEntry], list[RunEntry]]:
     reportable = [e for e in entries if e.results is not None]
     skipped = [e for e in entries if e.results is None]
     return reportable, skipped
-
-
-def gpu_label(env: dict) -> str | None:
-    """The GPU label, normalized: the first non-empty among the smi keys and
-    ``vendor``. The two ``*_smi*`` keys are smi output *lines — lists in
-    real files* — so the last non-empty line (the card line) is the label;
-    ``vendor`` is a plain string. Missing → ``None`` (chip omitted).
-    ``mismatch_chips`` (pair page) compares this same normalized value.
-    """
-    gpu = env.get("gpu") or {}
-    if gpu.get("models"):
-        return _gpu_models(gpu) or None
-    for key in ("nvidia_smi", "rocm_smi_productname"):
-        val = gpu.get(key)
-        if not val:
-            continue
-        lines = val if isinstance(val, list) else [val]
-        for line in reversed(lines):
-            text = str(line).strip()
-            if text:
-                return text
-    v = gpu.get("vendor")
-    if v is None:
-        return None
-    text = str(v).strip()
-    return text or None
 
 
 def _fmt(x, d=1) -> str:
@@ -163,9 +137,6 @@ def run_manifest(e: RunEntry) -> dict:
     if isinstance(notes, dict):
         for k, v in notes.items():
             chips.append(f"{k}: {v}")
-    gl = gpu_label(env)
-    if gl:
-        chips.append(gl)
     ctx = env.get("max_model_len")
     if ctx:
         try:
@@ -213,8 +184,7 @@ def _sampling_label(res: dict) -> str:
 def mismatch_chips(a: dict, b: dict) -> list[str]:
     """The pair page's comparability band: what differs between the two
     `results.json` files, in this order — corpus version, sampling
-    (greedy vs temperature), host, the normalized GPU label (the same
-    `gpu_label` `run_manifest` uses), and each `env.notes` key of the
+    (greedy vs temperature), host, and each `env.notes` key of the
     union of both files whose value differs or is present on only one
     side. Missing sides render as —. `[]` when everything matches.
     Total: any pair of `results.json` dicts returns a list without
@@ -233,10 +203,6 @@ def mismatch_chips(a: dict, b: dict) -> list[str]:
     hb = (b.get("env") or {}).get("host")
     if ha != hb:
         chips.append(f"{_or_dash(ha)} vs {_or_dash(hb)}")
-    ga = gpu_label(a.get("env") or {})
-    gb = gpu_label(b.get("env") or {})
-    if ga != gb:
-        chips.append(f"{_or_dash(ga)} vs {_or_dash(gb)}")
     na = (a.get("env") or {}).get("notes") or {}
     nb = (b.get("env") or {}).get("notes") or {}
     for k in sorted(set(na) | set(nb)):

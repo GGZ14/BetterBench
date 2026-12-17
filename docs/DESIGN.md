@@ -4,7 +4,7 @@ A plan for an open-source, percentile-based inference benchmark that measures ho
 serving stack *actually feels* across representative task categories, against any
 OpenAI-compatible `/v1` endpoint.
 
-**Status:** implemented (v26.12.1.1) · **License:** Apache-2.0 · **Language:** Python 3.10+
+**Status:** implemented (v26.12.2.1) · **License:** Apache-2.0 · **Language:** Python 3.10+
 
 ---
 
