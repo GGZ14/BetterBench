@@ -126,7 +126,7 @@ def run_manifest(e: RunEntry) -> dict:
         conc = concurrency_rows(res)
     except Exception:
         conc = []
-    chips = [str(env.get("model", "?")),
+    chips = [str(env.get("model_file") or env.get("model", "?")),
              str(env.get("endpoint", "?")),
              "corpus v" + str(res.get("corpus_version", "?"))]
     chips.append("greedy" if cfg.get("greedy")
@@ -147,7 +147,7 @@ def run_manifest(e: RunEntry) -> dict:
             chips.append(f"{ctx:,} tok context")
     return {
         "name": e.slug,
-        "model": env.get("model"),
+        "model": env.get("model_file") or env.get("model"),
         "endpoint": env.get("endpoint"),
         "timestamp": _pretty_ts(env.get("timestamp")),
         "chips": chips,

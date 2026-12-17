@@ -20,7 +20,8 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                  stall_ms: float = 0.0, usage_extra_tokens: int = 0,
                  no_usage: bool = False, reasoning: str = "off",
                  reasoning_tokens: int = 0, finish_reason: str = "stop",
-                 api_key: str | None = None, burst: int = 1):
+                 api_key: str | None = None, burst: int = 1,
+                 prefix_cache: bool = False, model_root: str | None = None):
     """Build the request handler.
 
     Beyond the fixed-timing defaults (one token per chunk, which is what the
@@ -43,7 +44,13 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
       api_key             if set, requests without a matching
                           'Authorization: Bearer <key>' header get an HTTP 401,
                           the way a gateway in front of a real server would respond
+      prefix_cache        report `prompt_tokens_details.cached_tokens`: the
+                          handler remembers every request it has seen and
+                          credits the longest shared message prefix, the way a
+                          real cache serves a replayed multi-turn history
     """
+    seen: list[list[tuple[str, str]]] = []   # past requests, as (role, content)
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -84,6 +91,8 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                 return
             if self.path.rstrip("/").endswith("/v1/models"):
                 entry = {"id": "mock"}
+                if model_root:                       # advertise the artifact path
+                    entry["root"] = model_root       # the client's probe basename-s it
                 if max_ctx:                      # advertise context like vLLM does
                     entry["max_model_len"] = max_ctx
                 body = json.dumps({"data": [entry]}).encode()
@@ -107,6 +116,21 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
             in_chars = sum(len(str(m.get("content", "")))
                            for m in body.get("messages", []))
             prompt_tokens = max(1, in_chars // 4)
+            # Emulate a prefix cache: the reuse a real server reports is the
+            # longest message-prefix any earlier request established.
+            cached_tokens = 0
+            if prefix_cache:
+                cur = [(m.get("role"), str(m.get("content", "")))
+                       for m in body.get("messages", [])]
+                for hist in seen:
+                    shared = 0
+                    for pair0, pair1 in zip(hist, cur):
+                        if pair0 != pair1:
+                            break
+                        shared += max(1, len(pair0[1]) // 4)
+                    cached_tokens = max(cached_tokens, shared)
+                cached_tokens = min(cached_tokens, prompt_tokens)
+                seen.append(cur)
             # Emulate a limited-context server: reject over-long prompts the way
             # vLLM/OpenAI do, so the harness's ctx-skip logic can be tested.
             if max_ctx and prompt_tokens + n > max_ctx:
@@ -175,6 +199,9 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                 last["usage"] = {"prompt_tokens": prompt_tokens,
                                  "completion_tokens": comp,
                                  "total_tokens": prompt_tokens + comp}
+                if prefix_cache:
+                    last["usage"]["prompt_tokens_details"] = \
+                        {"cached_tokens": cached_tokens}
             sse(last)
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
@@ -200,6 +227,9 @@ def main():
     ap.add_argument("--reasoning", choices=["off", "channel", "inline"], default="off")
     ap.add_argument("--reasoning-tokens", type=int, default=0)
     ap.add_argument("--finish-reason", default="stop")
+    ap.add_argument("--prefix-cache", action="store_true",
+                    help="report prompt_tokens_details.cached_tokens from the "
+                         "longest prefix shared with an earlier request")
     a = ap.parse_args()
     srv = ThreadingHTTPServer(("127.0.0.1", a.port),
                               make_handler(a.ttft_ms, a.itl_ms, a.tokens,
@@ -211,7 +241,8 @@ def main():
                                            reasoning=a.reasoning,
                                            reasoning_tokens=a.reasoning_tokens,
                                            finish_reason=a.finish_reason,
-                                           burst=a.burst))
+                                           burst=a.burst,
+                                           prefix_cache=a.prefix_cache))
     print(f"mock server on http://127.0.0.1:{a.port}  ttft={a.ttft_ms}ms itl={a.itl_ms}ms")
     srv.serve_forever()
 

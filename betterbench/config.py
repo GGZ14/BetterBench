@@ -37,6 +37,18 @@ class Config:
     prefill_max_tokens: int = 16     # keep decode tiny so TTFT is dominated by prefill
     prefill_ctx_margin: int = 256    # headroom (chat template/system tokens) when ctx-checking
 
+    # multi-turn prefix-cache sweep (opt-in: it deliberately warms the cache,
+    # and runs last so the nonce'd phases cannot inherit its prefixes)
+    run_cache: bool = False
+    cache_sessions: int = 4          # conversations, each on its own fresh long context
+    cache_turns: int = 8             # turns per conversation (turn 1 is the cold seed)
+    cache_seed_tokens: int = 4096    # context depth the follow-ups replay every turn
+    cache_reply_max_tokens: int = 128  # tiny keeps turns cheap; ~512 models agent-length replies
+
+    # run the concurrency sweep as simultaneous multi-turn conversations
+    # (one session per level slot) instead of single-shot requests
+    concurrency_multiturn: bool = False
+
     # context window: override the model's max context; if None it is auto-detected
     # from GET /v1/models (max_model_len). Depths that don't fit are skipped, not run.
     max_model_len: int | None = None
