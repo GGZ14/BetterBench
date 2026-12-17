@@ -196,4 +196,31 @@ def test_concurrency_multiturn_runs_one_session_per_slot(server, tmp_path):
     assert level["requests"] == 2 * 3      # level slots × turns, replayed
     assert level["ok"] == level["requests"]
     assert any(c for c in level["cached_tokens"]), "replayed turns must hit"
-    assert "simultaneous multi-turn" in render_markdown(res)
+    md = render_markdown(res)
+    assert "simultaneous multi-turn" in md
+    # Seed and replay turns are recorded separately: pooling them made TTFT
+    # p99 a cold-seed queueing number. 2 sessions -> 2 seeds, 4 replays.
+    assert level["sessions"] == 2
+    assert len(level["seed_ttft_ms"]) == 2
+    assert len(level["replay_ttft_ms"]) == 4
+    assert level["replay_hit_pct"] and all(h > 0.5 for h in level["replay_hit_pct"])
+    assert "seed TTFT p50" in md and "replay hit (med)" in md
+
+
+def test_concurrency_rows_prefers_replay_turns_for_ttft_in_multiturn_mode():
+    from betterbench.report import concurrency_rows
+    row = {"level": 4, "ok": 32, "requests": 32, "aggregate_tps": 200.0,
+           "ttft_ms": [50.0, 60.0, 1500.0], "decode_tps": [80.0],
+           "seed_ttft_ms": [1500.0, 1400.0],
+           "replay_ttft_ms": [50.0, 60.0, 70.0],
+           "replay_hit_pct": [0.9, 1.0]}
+    [r] = concurrency_rows({"concurrency": [row]})
+    assert r["multiturn"] and r["ttft_p50"] == 60.0 and r["ttft_n"] == 3
+    assert r["seed_ttft_p50"] == 1450.0
+    assert r["replay_hit_med"] == pytest.approx(0.95)
+    # Single-shot rows keep the pooled columns and no multiturn extras.
+    plain = {k: v for k, v in row.items()
+             if k not in ("seed_ttft_ms", "replay_ttft_ms", "replay_hit_pct")}
+    [p] = concurrency_rows({"concurrency": [plain]})
+    assert not p["multiturn"] and p["ttft_p50"] == 60.0 and p["ttft_n"] == 3
+    assert p["seed_ttft_p50"] is None and p["replay_hit_med"] is None

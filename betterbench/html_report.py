@@ -85,6 +85,8 @@ def _header(results, cfg, env, data=None) -> str:
     phases = phases_present(results)
     if len(phases) < len(PHASE_SECTIONS):
         chips.append(_chip(f'phases: {_esc(", ".join(phases) or "none")}'))
+    if cfg.get("concurrency_multiturn"):
+        chips.append(_chip("multiturn concurrency"))
     ctx = env.get("max_model_len")
     if ctx:
         chips.append(_chip(f"{int(ctx):,} tok context"))
@@ -125,9 +127,12 @@ def _finding(data) -> str:
     levels = [(v, level) for v, level in zip(conc["agg"], conc["levels"]) if v is not None]
     if len(levels) > 1:
         peak, level = max(levels)
-        requests = "request" if level == 1 else "requests"
+        if conc.get("multiturn"):
+            who = "multi-turn session" if level == 1 else "multi-turn sessions"
+        else:
+            who = "request" if level == 1 else "requests"
         sentences.append(f"Total throughput peaked at <strong>{_fmt(peak)} tok/s</strong> "
-                         f"with <strong>{_esc(level)}</strong> concurrent {requests}.")
+                         f"with <strong>{_esc(level)}</strong> concurrent {who}.")
     return f'<p class="finding">{" ".join(sentences)}</p>' if sentences else ""
 
 
@@ -174,8 +179,13 @@ def _tiles(comb, conc, data) -> str:
                        "First token, single stream", cats, data["ttft50"]))
     if conc:
         top = conc[-1]
+        if data["conc"].get("multiturn"):
+            sub = (f"{top['ok']} of {top['requests']} turns across "
+                   f"{top['level']} simultaneous sessions succeeded")
+        else:
+            sub = f"{top['ok']} of {top['requests']} requests succeeded"
         t.append(_tile(f"Total at {top['level']} concurrent", _fmt(top["aggregate_tps"]), "tok/s",
-                       f"{top['ok']} of {top['requests']} requests succeeded",
+                       sub,
                        [f"Concurrency {n}" for n in data["conc"]["levels"]], data["conc"]["agg"]))
     pre = data["pre"]
     if pre["depths"]:
@@ -337,14 +347,29 @@ def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
               _fmt((r["decode_cv"] or 0) * 100, 1, "%")]
              for r, dp in zip(rows, dpass)]))
     if conc:
-        out.append(_table(
-            "Concurrency sweep",
-            ["level", "ok/req", "aggregate t/s", "TTFT p50", "TTFT p99", "per-req decode med",
-             "per-req spread"],
-            [[c["level"], f"{c['ok']}/{c['requests']}", _fmt(c["aggregate_tps"]),
-              _fmt(c["ttft_p50"]), _gate(c["ttft_p99"], c["ttft_p99_ok"]),
-              _fmt(c["decode_med"]), _spread(cp, cdom, what="requests")]
-             for c, cp in zip(conc, cpass)]))
+        if any(c["multiturn"] for c in conc):
+            # Multiturn mode: level counts simultaneous sessions, req counts
+            # their turns, and TTFT describes replay turns only — the cold
+            # seed turn is its own column (it queues behind other seeds).
+            out.append(_table(
+                "Concurrency sweep · multiturn sessions (TTFT = replay turns)",
+                ["level", "ok/req", "aggregate t/s", "replay TTFT p50", "replay TTFT p99",
+                 "seed TTFT p50", "replay hit med", "per-req decode med", "per-req spread"],
+                [[c["level"], f"{c['ok']}/{c['requests']}", _fmt(c["aggregate_tps"]),
+                  _fmt(c["ttft_p50"]), _gate(c["ttft_p99"], c["ttft_p99_ok"]),
+                  _fmt(c["seed_ttft_p50"]),
+                  f"{c['replay_hit_med'] * 100:.0f}%" if c["replay_hit_med"] is not None else "—",
+                  _fmt(c["decode_med"]), _spread(cp, cdom, what="requests")]
+                 for c, cp in zip(conc, cpass)]))
+        else:
+            out.append(_table(
+                "Concurrency sweep",
+                ["level", "ok/req", "aggregate t/s", "TTFT p50", "TTFT p99", "per-req decode med",
+                 "per-req spread"],
+                [[c["level"], f"{c['ok']}/{c['requests']}", _fmt(c["aggregate_tps"]),
+                  _fmt(c["ttft_p50"]), _gate(c["ttft_p99"], c["ttft_p99_ok"]),
+                  _fmt(c["decode_med"]), _spread(cp, cdom, what="requests")]
+                 for c, cp in zip(conc, cpass)]))
     out += _reasoning_table(rrows)
     if pre:
         body = []
@@ -447,6 +472,9 @@ def render_sections(results: dict) -> dict:
             "ok": [c["ok"] for c in conc],
             "req": [c["requests"] for c in conc],
             "perPasses": [_clean(p) for p in passes["conc"]],
+            "multiturn": any(c["multiturn"] for c in conc),
+            "seed50": [_num(c["seed_ttft_p50"]) for c in conc],
+            "hit": [_num(c["replay_hit_med"]) for c in conc],
         },
         "pre": {
             "depths": [int(p["target_depth"]) for p in live_pre],
@@ -496,9 +524,15 @@ def render_sections(results: dict) -> dict:
             "Total token rate and median rate per request as simultaneous requests increase.",
             legend=[("Total", "var(--s1)", "line"), ("Per request", "var(--s2)", "line"),
                     ("Request range", "var(--s2-wash)")]))
+        ttft_desc = ("Typical and long waits for the first token. With few requests, "
+                     "p99 can reflect a single delay.")
+        if data["conc"]["multiturn"]:
+            ttft_desc = ("Replay-turn waits as simultaneous sessions increase; each "
+                         "session's cold seed turn is excluded here (see the table). "
+                         "With few turns, p99 can reflect a single delay.")
         figs.append(_figure(
             "cb-ttft", "Time to first token under concurrency",
-            "Typical and long waits for the first token. With few requests, p99 can reflect a single delay.",
+            ttft_desc,
             legend=[("Median", "var(--s1)", "line"), ("99th percentile", "var(--s2)", "line")]))
     if len(live_pre) > 1:
         note = ""
@@ -1269,7 +1303,7 @@ if (D.conc.levels.length > 1) {
   const lo = CP.map(p => p.length ? p[0] : null), hi = CP.map(p => p.length ? p[p.length - 1] : null);
   mount("cb-conc", (b, W) => lines(b, W, {
     id: "conc", aria: "Aggregate and per-request throughput as concurrency rises.",
-    x: C.levels.map(String), xTitle: "CONCURRENT REQUESTS", yTitle: "DECODE TOK/S",
+    x: C.levels.map(String), xTitle: C.multiturn ? "CONCURRENT SESSIONS" : "CONCURRENT REQUESTS", yTitle: "DECODE TOK/S",
     series: [{ name: "aggregate", v: C.agg, color: "var(--s1)", wash: true },
              { name: "per request", v: C.per, color: "var(--s2)" }],
     band: { lo: lo, hi: hi, fill: "var(--s2-wash)" },
@@ -1281,13 +1315,17 @@ if (D.conc.levels.length > 1) {
   }));
   mount("cb-ttft", (b, W) => lines(b, W, {
     id: "ttft", aria: "TTFT p50 and p99 by concurrency level.",
-    x: C.levels.map(String), xTitle: "CONCURRENT REQUESTS", yTitle: "TTFT (MS)",
+    x: C.levels.map(String), xTitle: C.multiturn ? "CONCURRENT SESSIONS" : "CONCURRENT REQUESTS", yTitle: "TTFT (MS)",
     series: [{ name: "p99", v: C.t99, color: "var(--s2)" },
              { name: "p50", v: C.t50, color: "var(--s1)" }],
     band: { lo: C.t50, hi: C.t99, fill: "var(--s2-wash)" },
     endFmt: v => fmt(v, v < 100 ? 1 : 0), tipHead: head,
     tipBody: i => row("var(--s2)", "p99", fmt(C.t99[i], 1) + " ms") +
-                  row("var(--s1)", "p50", fmt(C.t50[i], 1) + " ms")
+                  row("var(--s1)", "p50", fmt(C.t50[i], 1) + " ms") +
+                  (has(C.seed50[i]) ? sep +
+                    row(null, "seed TTFT p50", fmt(C.seed50[i], 1) + " ms") +
+                    row(null, "replay hit med", has(C.hit[i]) ? fmt(C.hit[i] * 100, 0) + "%" : "—")
+                   : "")
   }));
 }
 if (D.pre.depths.length > 1) {

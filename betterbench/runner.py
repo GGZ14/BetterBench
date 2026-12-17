@@ -82,6 +82,12 @@ async def concurrency_sweep(endpoint: str, model: str,
             f"{'sessions' if multiturn else 'requests'}")
         sem = asyncio.Semaphore(level)
         recs: list[RunResult] = []
+        # Multiturn splits by turn role within the session: the cold seed
+        # (turn 1 of every session) and the replay turns are different
+        # populations — pooling them makes TTFT p99 a seed-queueing number
+        # wearing a warm-latency label.
+        seeds: list[RunResult] = []
+        replays: list[RunResult] = []
         t0 = time.perf_counter()
 
         async def worker(idx: int):
@@ -93,6 +99,9 @@ async def concurrency_sweep(endpoint: str, model: str,
                                            cfg.cache_turns, rng),
                         cfg, api_key=api_key, prompt_id_prefix=f"c{idx}")
                     recs.extend(rs)
+                    if rs:
+                        seeds.append(rs[0])
+                        replays.extend(rs[1:])
                 else:
                     recs.append(await _one(endpoint, model, flat[idx % len(flat)],
                                           cfg, rng, api_key))
@@ -101,7 +110,7 @@ async def concurrency_sweep(endpoint: str, model: str,
         wall = time.perf_counter() - t0
         ok = [r for r in recs if r.ok]
         comp = sum((r.completion_tokens or 0) for r in ok)
-        out.append({
+        row = {
             "level": level, "requests": len(recs), "ok": len(ok), "wall_s": wall,
             "aggregate_tps": (comp / wall) if wall else 0.0,
             "ttft_ms": [r.ttft_ms for r in ok if r.ttft_ms],
@@ -114,7 +123,22 @@ async def concurrency_sweep(endpoint: str, model: str,
             "cached_tokens": [r.cached_tokens for r in ok
                               if r.cached_tokens is not None],
             "batched_runs": sum(1 for r in ok if r.chunk_token_mismatch),
-        })
+        }
+        if multiturn:
+            # Hit needs the prompt denominator the pooled row never stored;
+            # precompute it per replay turn (None when unreported, dropped).
+            row.update({
+                "sessions": level,
+                "seed_ttft_ms": [r.ttft_ms for r in seeds
+                                 if r.ok and r.ttft_ms],
+                "replay_ttft_ms": [r.ttft_ms for r in replays
+                                   if r.ok and r.ttft_ms],
+                "replay_hit_pct": [r.cached_tokens / r.prompt_tokens
+                                   for r in replays
+                                   if r.ok and r.cached_tokens is not None
+                                   and r.prompt_tokens],
+            })
+        out.append(row)
     return out
 
 

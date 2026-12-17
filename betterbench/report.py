@@ -226,17 +226,32 @@ def single_rows(results: dict) -> list[dict]:
 
 
 def concurrency_rows(results: dict) -> list[dict]:
-    """Per-level concurrency rows. Shared by the markdown and HTML reports."""
+    """Per-level concurrency rows. Shared by the markdown and HTML reports.
+
+    In multiturn mode the TTFT columns describe the replay turns only: the
+    cold seed turn of each session is a different population (full prefill,
+    and queued behind the other sessions' seeds), recorded separately as
+    `seed_ttft_p50`. Pooling them made p99 a seed-queueing artifact. The
+    seed list is empty only when every session failed its first turn, in
+    which case there are no replay turns to prefer and the pool stands."""
     rows = []
     for s in results.get("concurrency", []):
-        td = summarize(s.get("ttft_ms", []))
+        multiturn = "replay_ttft_ms" in s
+        ttfts = s.get("replay_ttft_ms") if multiturn and s.get("replay_ttft_ms") \
+            else s.get("ttft_ms", [])
+        td = summarize(ttfts)
         dd = summarize(s.get("decode_tps", []))
+        sd = summarize(s.get("seed_ttft_ms", []))
+        hd = summarize(s.get("replay_hit_pct", []))
         rows.append({
             "level": s["level"], "ok": s["ok"], "requests": s["requests"],
             "aggregate_tps": s["aggregate_tps"],
             "ttft_p50": td.median, "ttft_p99": td.p99, "decode_med": dd.median,
             "ttft_n": td.n,
             "ttft_p99_ok": enough_samples_for_percentile(td.n, 99),
+            "multiturn": multiturn, "sessions": s.get("sessions"),
+            "seed_ttft_p50": sd.median if sd.n else None,
+            "replay_hit_med": hd.median if hd.n else None,
         })
     return rows
 
@@ -451,17 +466,32 @@ def render_markdown(results: dict) -> str:
 
     sweep = results.get("concurrency", [])
     if sweep:
+        crows = concurrency_rows(results)
+        mt_mode = any(c["multiturn"] for c in crows)
         L.append("## Concurrency sweep\n")
-        if cfg.get("concurrency_multiturn"):
+        if mt_mode:
             L.append("*Multiturn mode: `req` counts the turns of `level` "
                      "simultaneous multi-turn conversations (one session per "
-                     "level slot), replaying history every turn.*\n")
-        L.append("| level | ok/req | aggregate t/s | TTFT p50 | TTFT p99 | per-req decode t/s (med) |")
-        L.append("|--:|--:|--:|--:|--:|--:|")
-        for c in concurrency_rows(results):
-            L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
-                     f"{c['aggregate_tps']:.1f} | {_fmt(c['ttft_p50'])} | "
-                     f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | {_fmt(c['decode_med'])} |")
+                     "level slot), replaying history every turn. TTFT columns "
+                     "are the replay turns only; each session's cold seed "
+                     "turn is reported separately — pooling them made p99 a "
+                     "seed-queueing number.*\n")
+            L.append("| level | ok/req | aggregate t/s | replay TTFT p50 | replay TTFT p99 | seed TTFT p50 | replay hit (med) | per-req decode t/s (med) |")
+            L.append("|--:|--:|--:|--:|--:|--:|--:|--:|")
+            for c in crows:
+                hit = f"{c['replay_hit_med'] * 100:.0f}%" \
+                    if c["replay_hit_med"] is not None else "—"
+                L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
+                         f"{c['aggregate_tps']:.1f} | {_fmt(c['ttft_p50'])} | "
+                         f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | "
+                         f"{_fmt(c['seed_ttft_p50'])} | {hit} | {_fmt(c['decode_med'])} |")
+        else:
+            L.append("| level | ok/req | aggregate t/s | TTFT p50 | TTFT p99 | per-req decode t/s (med) |")
+            L.append("|--:|--:|--:|--:|--:|--:|")
+            for c in crows:
+                L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
+                         f"{c['aggregate_tps']:.1f} | {_fmt(c['ttft_p50'])} | "
+                         f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | {_fmt(c['decode_med'])} |")
         L.append("")
 
     prefill = results.get("prefill", [])

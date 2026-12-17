@@ -344,7 +344,7 @@
 </div>
 <script>
 "use strict";
-const D = {"cats": ["prose", "code"], "runs": [1, 1], "decode": [100.0, 100.0], "decodeIqr": [0.0, 0.0], "decodePasses": [[100.0], [100.0]], "cv": [0.0, 0.0], "itlLow": [null, 50.0], "itlMed": [null, 50.0], "itlHigh": [null, 50.0], "batched": true, "updP50": [20.0, 20.0], "updP99": [20.0, 20.0], "tokPerUpd": [4.0, 1.0], "ttft50": [50.0, 50.0], "combined": 100.0, "conc": {"levels": [1, 4, 8], "agg": [120.5, 410.25, 733.9], "t50": [40.0, 120.0, 310.0], "t99": [40.98, 121.96, 323.72], "per": [120.5, 102.5, 91.7], "ok": [5, 4, 7], "req": [5, 4, 8], "perPasses": [[119.8, 120.5, 121.2], [101.9, 102.5, 103.1], [90.2, 91.7, 93.5]]}, "pre": {"depths": [1024, 4096, 16384], "tok": [1022.0, 4089.0, 16375.0], "low": [108.7, 107.7, 108.5], "med": [111.15, 108.80000000000001, 108.75], "high": [113.55099999999999, 109.878, 108.995], "t50": [9.2, 37.6, 150.6], "passes": [[108.7, 113.6], [107.7, 109.9], [108.5, 109.0]]}, "mt": {"turns": [], "n": [], "prompt": [], "cached": [], "hit": [], "ttft50": [], "ttftLo": [], "ttftHi": [], "noncached": [], "reported": false}};
+const D = {"cats": ["prose", "code"], "runs": [1, 1], "decode": [100.0, 100.0], "decodeIqr": [0.0, 0.0], "decodePasses": [[100.0], [100.0]], "cv": [0.0, 0.0], "itlLow": [null, 50.0], "itlMed": [null, 50.0], "itlHigh": [null, 50.0], "batched": true, "updP50": [20.0, 20.0], "updP99": [20.0, 20.0], "tokPerUpd": [4.0, 1.0], "ttft50": [50.0, 50.0], "combined": 100.0, "conc": {"levels": [1, 4, 8], "agg": [120.5, 410.25, 733.9], "t50": [40.0, 120.0, 310.0], "t99": [40.98, 121.96, 323.72], "per": [120.5, 102.5, 91.7], "ok": [5, 4, 7], "req": [5, 4, 8], "perPasses": [[119.8, 120.5, 121.2], [101.9, 102.5, 103.1], [90.2, 91.7, 93.5]], "multiturn": false, "seed50": [null, null, null], "hit": [null, null, null]}, "pre": {"depths": [1024, 4096, 16384], "tok": [1022.0, 4089.0, 16375.0], "low": [108.7, 107.7, 108.5], "med": [111.15, 108.80000000000001, 108.75], "high": [113.55099999999999, 109.878, 108.995], "t50": [9.2, 37.6, 150.6], "passes": [[108.7, 113.6], [107.7, 109.9], [108.5, 109.0]]}, "mt": {"turns": [], "n": [], "prompt": [], "cached": [], "hit": [], "ttft50": [], "ttftLo": [], "ttftHi": [], "noncached": [], "reported": false}};
 const NS = "http://www.w3.org/2000/svg";
 const theme = document.getElementById("theme");
 if (theme) {
@@ -779,7 +779,7 @@ if (D.conc.levels.length > 1) {
   const lo = CP.map(p => p.length ? p[0] : null), hi = CP.map(p => p.length ? p[p.length - 1] : null);
   mount("cb-conc", (b, W) => lines(b, W, {
     id: "conc", aria: "Aggregate and per-request throughput as concurrency rises.",
-    x: C.levels.map(String), xTitle: "CONCURRENT REQUESTS", yTitle: "DECODE TOK/S",
+    x: C.levels.map(String), xTitle: C.multiturn ? "CONCURRENT SESSIONS" : "CONCURRENT REQUESTS", yTitle: "DECODE TOK/S",
     series: [{ name: "aggregate", v: C.agg, color: "var(--s1)", wash: true },
              { name: "per request", v: C.per, color: "var(--s2)" }],
     band: { lo: lo, hi: hi, fill: "var(--s2-wash)" },
@@ -791,13 +791,17 @@ if (D.conc.levels.length > 1) {
   }));
   mount("cb-ttft", (b, W) => lines(b, W, {
     id: "ttft", aria: "TTFT p50 and p99 by concurrency level.",
-    x: C.levels.map(String), xTitle: "CONCURRENT REQUESTS", yTitle: "TTFT (MS)",
+    x: C.levels.map(String), xTitle: C.multiturn ? "CONCURRENT SESSIONS" : "CONCURRENT REQUESTS", yTitle: "TTFT (MS)",
     series: [{ name: "p99", v: C.t99, color: "var(--s2)" },
              { name: "p50", v: C.t50, color: "var(--s1)" }],
     band: { lo: C.t50, hi: C.t99, fill: "var(--s2-wash)" },
     endFmt: v => fmt(v, v < 100 ? 1 : 0), tipHead: head,
     tipBody: i => row("var(--s2)", "p99", fmt(C.t99[i], 1) + " ms") +
-                  row("var(--s1)", "p50", fmt(C.t50[i], 1) + " ms")
+                  row("var(--s1)", "p50", fmt(C.t50[i], 1) + " ms") +
+                  (has(C.seed50[i]) ? sep +
+                    row(null, "seed TTFT p50", fmt(C.seed50[i], 1) + " ms") +
+                    row(null, "replay hit med", has(C.hit[i]) ? fmt(C.hit[i] * 100, 0) + "%" : "—")
+                   : "")
   }));
 }
 if (D.pre.depths.length > 1) {
