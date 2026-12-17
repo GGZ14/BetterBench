@@ -512,27 +512,33 @@ def render_sections(results: dict) -> dict:
             legend=[("median", "var(--s1)", "line"), ("1% low → 99% high", "var(--s1-band)")],
             note=note, wide=True))
     if len(mtrows) > 1 and any(r["ttft_p50"] is not None for r in mtrows):
-        # TTFT by turn is the one-line story of a prefix cache: turn 1 pays
-        # the full prefill, later turns replay it — but only when the server
-        # reports cached_tokens can the tooltip attribute the drop to reuse
-        # rather than, say, a warm kernel or a shorter prompt.
-        note = ""
+        # TTFT (left axis) and hit rate (right axis) by turn — the one-line
+        # story of a prefix cache: turn 1 pays the full prefill, later turns
+        # replay it. Turn 1 is left off the TTFT line (its cold value is in
+        # the note and the tooltip): plotted, it stretches the axis until
+        # warm-turn variation reads as zero. The hit series keeps turn 1, so
+        # the 0% -> warm jump still opens the chart. Hovering attributes the
+        # drop to reuse only when the server reports cached_tokens.
+        cold = mtrows[0]["ttft_p50"]
+        note = (f"Turn 1 ({_fmt(cold, 0)} ms, cold) is not on the TTFT line — "
+                "plotting it would flatten every warm turn against the axis.")
         if not data["mt"]["reported"]:
-            note = ("This server does not report <code>cached_tokens</code>; "
-                    "reuse is inferred from the TTFT drop after turn 1.")
+            note += (" This server does not report <code>cached_tokens</code>, "
+                     "so the hit line is absent and reuse is inferred from TTFT.")
         stopped = [s for s in (results.get("cache") or {}).get("sessions", [])
                    if s.get("stopped")]
         if stopped:
             note += (f" {len(stopped)} conversation(s) ended early "
                      f"({stopped[0]['stopped']}).")
         figs.append(_figure(
-            "cb-cache", "Time to first token by turn",
+            "cb-cache", "Time to first token and cache hit rate by turn",
             "Turn 1 is the cold seed; every later turn replays the full "
-            "history, replies included. The drop after turn 1 is the prefix "
-            "cache paying off — growing prompts that stop costing time.",
-            legend=[("median", "var(--s1)", "line"),
-                    ("session range", "var(--s1-band)")],
-            note=note.strip(), wide=True))
+            "history, replies included. Growing prompts whose TTFT stops "
+            "growing — at a ~97% hit rate — are the prefix cache paying off.",
+            legend=[("median TTFT", "var(--s1)", "line"),
+                    ("session range", "var(--s1-band)"),
+                    ("cache hit %", "var(--s2)", "line")],
+            note=note, wide=True))
     figures = ""
     if figs:
         figures = '  <section class="charts">\n' + "\n".join(figs) + "\n  </section>"
@@ -1018,18 +1024,33 @@ function rows(b, W, o) {
        end labels, crosshair --- */
 function lines(b, W, o) {
   const n = o.x.length, S = o.series, multi = S.length > 1;
-  const bandOk = o.band && o.band.lo.every(has) && o.band.hi.every(has);
-  const all = S.flatMap(s => s.v).concat(bandOk ? o.band.hi : []).filter(has);
+  /* A band may skip points (the cache chart leaves turn 1 off its TTFT line);
+     draw it over the indices that have both edges. */
+  const bandIdx = o.band ? o.band.lo.map((v, i) => i)
+    .filter(i => has(o.band.lo[i]) && has(o.band.hi[i])) : [];
+  const bandOk = bandIdx.length > 1;
+  /* Optional right axis: series flagged `axis: 2` get their own scale and
+     tick column, so two unlike quantities can share one plot honestly. */
+  const leftS = S.filter(s => s.axis !== 2), rightS = S.filter(s => s.axis === 2);
+  const all = leftS.flatMap(s => s.v)
+    .concat(bandOk ? o.band.hi.filter(has) : []).filter(has);
   const sc = scale(0, Math.max(...all), 4), tf = tickFmt(sc);
-  const ends = S.map(s => has(s.v[n - 1]) ? o.endFmt(s.v[n - 1]) : "");
+  const scR = rightS.length
+    ? scale(0, Math.max(...rightS.flatMap(s => s.v).filter(has)), 4) : null;
+  const tfR = scR ? tickFmt(scR) : null;
+  const ends = S.map(s => has(s.v[n - 1]) ? (s.endFmt || o.endFmt)(s.v[n - 1]) : "");
   const endW = Math.max(...ends.map((t, k) =>
     Math.max(textW(t, FONT.end), multi ? textW(S[k].name, FONT.tick) : 0))) + 18;
+  const rTickW = scR ? Math.max(...scR.ticks.map(t => textW(tfR(t), FONT.tick))) + 12 : 0;
   const H = o.height || 270;
-  const M = { t: 28, r: Math.ceil(endW),
+  const M = { t: 28, r: Math.ceil(endW + rTickW),
               b: 44, l: Math.ceil(Math.max(...sc.ticks.map(t => textW(tf(t), FONT.tick)))) + 14 };
   const iw = Math.max(40, W - M.l - M.r), ih = H - M.t - M.b;
   const X = i => M.l + (n === 1 ? iw / 2 : (iw * i) / (n - 1));
   const Y = v => M.t + ih - (ih * (v - sc.min)) / (sc.max - sc.min);
+  const YR = v => scR ? M.t + ih - (ih * (v - scR.min)) / (scR.max - scR.min) : Y(v);
+  const Yfor = s => s.axis === 2 ? YR : Y;
+  const endX = X(n - 1) + 10 + rTickW;
   const svg = el("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img",
                           "aria-label": o.aria });
   sc.ticks.forEach(t => {
@@ -1039,6 +1060,12 @@ function lines(b, W, o) {
                        tf(t)));
   });
   svg.appendChild(el("text", { x: M.l, y: M.t - 14, class: "axtitle" }, o.yTitle));
+  if (scR) {
+    scR.ticks.forEach(t => svg.appendChild(el("text",
+      { x: M.l + iw + 10, y: YR(t) + 3.5, class: "tick", "text-anchor": "start" }, tfR(t))));
+    svg.appendChild(el("text", { x: M.l + iw, y: M.t - 14, class: "axtitle",
+                                 "text-anchor": "end" }, o.yTitle2 || ""));
+  }
   /* thin the x labels when they would collide */
   const lw = Math.max(...o.x.map(s => textW(s, FONT.tick))) + 10;
   const every = n > 1 ? Math.max(1, Math.ceil(lw / (iw / (n - 1)))) : 1;
@@ -1050,13 +1077,13 @@ function lines(b, W, o) {
   });
   if (o.xTitle) svg.appendChild(el("text", { x: M.l + iw, y: H - 6, class: "axtitle",
                                              "text-anchor": "end" }, o.xTitle));
-  const pathOf = v => { let d = "", pen = false;
+  const pathOf = (v, Yf) => { let d = "", pen = false;
     v.forEach((y, i) => { if (!has(y)) { pen = false; return; }
-      d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Y(y).toFixed(1); pen = true; });
+      d += (pen ? "L" : "M") + X(i).toFixed(1) + " " + Yf(y).toFixed(1); pen = true; });
     return d; };
   if (bandOk) {
-    const up = o.band.hi.map((v, i) => (i ? "L" : "M") + X(i) + " " + Y(v)).join(" ");
-    const dn = o.band.lo.map((_, i) => "L" + X(n - 1 - i) + " " + Y(o.band.lo[n - 1 - i])).join(" ");
+    const up = bandIdx.map((idx, k) => (k ? "L" : "M") + X(idx) + " " + Y(o.band.hi[idx])).join(" ");
+    const dn = [...bandIdx].reverse().map(idx => "L" + X(idx) + " " + Y(o.band.lo[idx])).join(" ");
     svg.appendChild(el("path", { d: up + " " + dn + " Z", fill: o.band.fill, stroke: "none" }));
   }
   const defs = el("defs", {}); svg.appendChild(defs);
@@ -1067,26 +1094,26 @@ function lines(b, W, o) {
       g.appendChild(el("stop", { offset: 0, "stop-color": s.color, "stop-opacity": 0.12 }));
       g.appendChild(el("stop", { offset: 1, "stop-color": s.color, "stop-opacity": 0 }));
       defs.appendChild(g);
-      svg.appendChild(el("path", { d: pathOf(s.v) + ` L${X(n - 1)} ${Y(sc.min)} L${X(0)} ${Y(sc.min)} Z`,
+      svg.appendChild(el("path", { d: pathOf(s.v, Yfor(s)) + ` L${X(n - 1)} ${Yfor(s)(s.axis === 2 ? scR.min : sc.min)} L${X(0)} ${Yfor(s)(s.axis === 2 ? scR.min : sc.min)} Z`,
                                    fill: `url(#${gid})` }));
     }
   });
   S.forEach(s => {
-    svg.appendChild(el("path", { d: pathOf(s.v), fill: "none", stroke: s.color, "stroke-width": 2,
+    svg.appendChild(el("path", { d: pathOf(s.v, Yfor(s)), fill: "none", stroke: s.color, "stroke-width": 2,
                                  "stroke-linejoin": "round", "stroke-linecap": "round" }));
     s.v.forEach((v, i) => { if (has(v)) svg.appendChild(el("circle", {
-      cx: X(i), cy: Y(v), r: 4, fill: s.color, stroke: "var(--surface)", "stroke-width": 2 })); });
+      cx: X(i), cy: Yfor(s)(v), r: 4, fill: s.color, stroke: "var(--surface)", "stroke-width": 2 })); });
   });
   /* end labels: value, plus the series name when there are several; a label
      that would collide is dropped (the legend still names every series) */
   const placed = [];
   S.map((s, k) => ({ s, k, v: s.v[n - 1] })).filter(e => has(e.v))
     .sort((a, b) => b.v - a.v).forEach(e => {
-      const y = Y(e.v), need = multi ? 26 : 14;
+      const y = Yfor(e.s)(e.v), need = multi ? 26 : 14;
       if (placed.some(py => Math.abs(py - y) < need)) return;
       placed.push(y);
-      svg.appendChild(el("text", { x: X(n - 1) + 10, y: y + 4, class: "endlab" }, ends[e.k]));
-      if (multi) svg.appendChild(el("text", { x: X(n - 1) + 10, y: y + 17, class: "endname" },
+      svg.appendChild(el("text", { x: endX, y: y + 4, class: "endlab" }, ends[e.k]));
+      if (multi) svg.appendChild(el("text", { x: endX, y: y + 17, class: "endname" },
                                      e.s.name));
     });
   const cross = el("line", { class: "cross", y1: M.t, y2: M.t + ih, opacity: 0 });
@@ -1103,8 +1130,8 @@ function lines(b, W, o) {
     cross.setAttribute("x1", X(i)); cross.setAttribute("x2", X(i)); cross.setAttribute("opacity", 1);
     S.forEach((s, k) => { const v = s.v[i];
       focus[k].setAttribute("opacity", has(v) ? 1 : 0);
-      if (has(v)) { focus[k].setAttribute("cx", X(i)); focus[k].setAttribute("cy", Y(v)); } });
-    const top = Math.min(...S.map(s => s.v[i]).filter(has).map(Y));
+      if (has(v)) { focus[k].setAttribute("cx", X(i)); focus[k].setAttribute("cy", Yfor(s)(v)); } });
+    const top = Math.min(...S.map(s => has(s.v[i]) ? Yfor(s)(s.v[i]) : Infinity));
     showTip(b, X(i), isFinite(top) ? top : M.t, `<div class="th">${o.tipHead(i)}</div>` + o.tipBody(i));
   });
   hit.addEventListener("pointerleave", () => {
@@ -1215,11 +1242,20 @@ if (D.pre.depths.length > 1) {
 }
 if (D.mt.turns.length > 1) {
   const MT = D.mt;
+  /* Turn 1 is off the TTFT line on purpose: at full cold-prefill cost it
+     stretches the axis until every warm turn reads as zero. The hit series
+     keeps turn 1, so the cold-to-warm jump is still the first thing seen. */
+  const offFirst = a => a.map((v, i) => i === 0 ? null : v);
   mount("cb-cache", (b, W) => lines(b, W, {
-    id: "cache", aria: "Median time to first token by conversation turn, cold first turn then replayed turns.", height: 290,
-    x: MT.turns.map(String), xTitle: "TURN", yTitle: "TTFT (MS)",
-    series: [{ name: "median", v: MT.ttft50, color: "var(--s1)" }],
-    band: { lo: MT.ttftLo, hi: MT.ttftHi, fill: "var(--s1-band)" },
+    id: "cache", aria: "Median time to first token and cache hit rate by conversation turn.", height: 290,
+    x: MT.turns.map(String), xTitle: "TURN", yTitle: "TTFT (MS)", yTitle2: "CACHE HIT (%)",
+    series: [{ name: "median TTFT", v: offFirst(MT.ttft50), color: "var(--s1)",
+               endFmt: v => fmt(v, v < 100 ? 1 : 0) }]
+      .concat(MT.reported ? [{ name: "cache hit", axis: 2, color: "var(--s2)",
+               v: MT.hit.map(v => has(v) ? v * 100 : null),
+               endFmt: v => fmt(v, 0) + "%" }] : []),
+    band: { lo: offFirst(MT.ttftLo), hi: offFirst(MT.ttftHi),
+            fill: "var(--s1-band)" },
     endFmt: v => fmt(v, v < 100 ? 1 : 0),
     tipHead: i => "Turn " + MT.turns[i] + " · " + fmt(MT.prompt[i], 0) + " prompt tok · " + MT.n[i] + " sessions",
     tipBody: i => row(null, "TTFT p50", fmt(MT.ttft50[i], 1) + " ms") +
