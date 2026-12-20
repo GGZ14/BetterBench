@@ -168,6 +168,13 @@ combined score, and a latency pair that depends on what the server actually stre
   in one network write have no time *between* them, so BetterBench reports the gap it
   measured rather than inventing a per-token number. p99 is the stutter.
 
+**Reasoning effort** — use `--reasoning-effort none` with `run` or `ab` to ask the
+model to skip thinking. Other choices are `minimal`, `low`, `medium`, `high`, `xhigh`
+and `max`. Support varies by endpoint. The flag overrides `reasoning_effort` in
+the JSON config for every phase and both A/B endpoints. Reports show the requested
+level. To use the server default, omit the flag and leave the config value unset
+or `null`.
+
 **Reasoning / answer split** — on a thinking model, TTFT is time to the first *thinking*
 token, a wait nobody experiences. Where the split is detectable, the report adds the
 reasoning share and **TTFA** — time to the first *answer* token — always with the `k/N` runs

@@ -305,6 +305,8 @@ def render_markdown(results: dict) -> str:
              f"`{fp.get('model','?')}`  ·  **host**: {fp.get('host','?')}")
     bits = [f"- **corpus**: v{results.get('corpus_version','?')}",
             f"**sampling**: {'greedy' if cfg.get('greedy') else 'temp '+str(cfg.get('temperature'))}"]
+    if cfg.get("reasoning_effort") is not None:
+        bits.append(f"**requested reasoning effort**: {cfg['reasoning_effort']}")
     # passes/cat describes the single-stream phase; on a prefill- or
     # concurrency-only run it would be a number nothing was measured with.
     if results.get("single_stream"):
@@ -466,6 +468,9 @@ def render_ab_markdown(ab: dict) -> str:
     L = ["# BetterBench — paired A/B\n"]
     L.append(f"- **A**: `{ab['endpoint_a']}`  vs  **B**: `{ab['endpoint_b']}`  ·  "
              f"model `{ab['model']}`  ·  **{ab['pairs']}** interleaved pairs")
+    effort = (ab.get("config") or {}).get("reasoning_effort")
+    if effort is not None:
+        L.append(f"- **requested reasoning effort**: {effort}")
     mde = ab.get("target_mde_pct", 1.0)
     L.append(f"- paired CV of decode diff: {ab['paired_cv']*100:.2f}%  ·  "
              f"pairs needed for {mde}% MDE: ~{ab['pairs_needed_for_mde']}\n")

@@ -5,6 +5,8 @@ import json
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
 
 @dataclass
 class Config:
@@ -55,6 +57,7 @@ class Config:
 
     # misc
     timeout_s: float = 600.0
+    reasoning_effort: str | None = None  # omit the field to keep the server default
 
     def effective_temp(self) -> float:
         return 0.0 if self.greedy else self.temperature
