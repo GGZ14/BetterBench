@@ -237,7 +237,13 @@ class RunResult:
                 else [])
 
     def as_dict(self) -> dict:
-        return dict(self.__dict__)
+        d = dict(self.__dict__)
+        # `text` is the streamed answer, kept only when the caller asked for
+        # it (`capture_text`, for replaying multi-turn history). It is the one
+        # thing here the caller never wants archived: the benchmark records
+        # timings, not transcripts.
+        d.pop("text", None)
+        return d
 
 
 def _resolve_split(res: RunResult, tl: _Timeline, t0: float, comp: int) -> None:
@@ -387,7 +393,11 @@ def stream_chat_sync(base_url: str, model: str, messages: list[dict], *,
                      top_k: int | None = 20, seed: int | None = None,
                      category: str = "", prompt_id: str = "",
                      extra_body: dict | None = None,
-                     timeout: float = 600.0, api_key: str | None = None) -> RunResult:
+                     timeout: float = 600.0, api_key: str | None = None,
+                     capture_text: bool = False) -> RunResult:
+    """One streamed request, timed. With `capture_text` the streamed *content*
+    (never the reasoning deltas — an agent replays messages, not thoughts)
+    arrives as `res.text` for the caller to replay; see RunResult.as_dict."""
     url = base_url.rstrip("/") + "/chat/completions"
     u = urllib.parse.urlparse(url)
     payload = _build_payload(model, messages, max_tokens=max_tokens,
@@ -399,6 +409,7 @@ def stream_chat_sync(base_url: str, model: str, messages: list[dict], *,
     conn = ConnCls(u.hostname, u.port or (443 if u.scheme == "https" else 80),
                    timeout=timeout)
     tl = _Timeline()
+    text_parts: list[str] = []
     usage: dict | None = None
     t0 = time.perf_counter()
     try:
@@ -439,6 +450,8 @@ def stream_chat_sync(base_url: str, model: str, messages: list[dict], *,
                 reasoning = None
             if content is not None or reasoning is not None:
                 tl.add(content, reasoning)
+                if content and capture_text:
+                    text_parts.append(content)
     except Exception as e:  # noqa: BLE001
         res.error = f"{type(e).__name__}: {e}"
         return res
@@ -447,7 +460,10 @@ def stream_chat_sync(base_url: str, model: str, messages: list[dict], *,
             conn.close()
         except Exception:
             pass
-    return _finalize(res, tl, t0, time.perf_counter(), usage)
+    res = _finalize(res, tl, t0, time.perf_counter(), usage)
+    if capture_text:
+        res.text = "".join(text_parts)
+    return res
 
 
 async def stream_chat(base_url: str, model: str, messages: list[dict],

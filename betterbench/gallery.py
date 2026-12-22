@@ -135,6 +135,8 @@ def run_manifest(e: RunEntry) -> dict:
         chips.append(f"requested reasoning effort: {cfg['reasoning_effort']}")
     chips.append("cold prefix cache (nonce)" if cfg.get("unique_nonce")
                  else "warm prefix cache")
+    if cfg.get("concurrency_multiturn"):
+        chips.append("multiturn concurrency")
     notes = env.get("notes")
     if isinstance(notes, dict):
         for k, v in notes.items():
@@ -186,11 +188,11 @@ def _sampling_label(res: dict) -> str:
 def mismatch_chips(a: dict, b: dict) -> list[str]:
     """The pair page's comparability band: what differs between the two
     `results.json` files, in this order — corpus version, sampling
-    (greedy vs temperature), reasoning effort, host, and each `env.notes`
-    key of the union of both files whose value differs or is present on
-    only one side. Missing sides render as —. `[]` when everything matches.
-    Total: any pair of `results.json` dicts returns a list without
-    raising (all lookups are `.get`).
+    (greedy vs temperature), reasoning effort, concurrency mode, host, and
+    each `env.notes` key of the union of both files whose value differs or
+    is present on only one side. Missing sides render as —. `[]` when
+    everything matches. Total: any pair of `results.json` dicts returns a
+    list without raising (all lookups are `.get`).
     """
     chips: list[str] = []
     ca = a.get("corpus_version")
@@ -205,6 +207,12 @@ def mismatch_chips(a: dict, b: dict) -> list[str]:
     rb = (b.get("config") or {}).get("reasoning_effort")
     if ra != rb:
         chips.append(f"reasoning effort: {_or_dash(ra)} vs {_or_dash(rb)}")
+    ma = bool((a.get("config") or {}).get("concurrency_multiturn"))
+    mb = bool((b.get("config") or {}).get("concurrency_multiturn"))
+    if ma != mb:
+        chips.append(
+            f"concurrency: {'multiturn' if ma else 'single-shot'} vs "
+            f"{'multiturn' if mb else 'single-shot'}")
     ha = (a.get("env") or {}).get("host")
     hb = (b.get("env") or {}).get("host")
     if ha != hb:

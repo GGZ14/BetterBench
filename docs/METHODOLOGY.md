@@ -182,7 +182,7 @@ medians" with a pointer to `betterbench ab`. (The terminal form shows only the
 per-category decode table — medians, Δ%, the same 95% paired-t CI, and verdict —
 with an "unpaired in time; prefer `betterbench ab`" footer.)
 
-**The mismatch chips.** The chips row (corpus version, sampling, reasoning effort, host, and any differing
+**The mismatch chips.** The chips row (corpus version, sampling, reasoning effort, concurrency mode, host, and any differing
 `--note` value) **flags, it does not block** — the page still renders, because the user
 judges comparability with all the evidence on screen that the chips then narrate. A
 corpus-version mismatch means the *prompts differed*: the combined decode Δ and the

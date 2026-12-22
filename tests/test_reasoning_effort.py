@@ -104,6 +104,20 @@ def test_ab_effort(server, tmp_path, chats, capsys):
     assert "**requested reasoning effort**: medium" in capsys.readouterr().out
 
 
+def test_multiturn_effort(server, tmp_path, chats):
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({
+        "cache_sessions": 1, "cache_turns": 2,
+        "cache_seed_tokens": 200, "cache_reply_max_tokens": 8,
+        "concurrency_levels": [2], "concurrency_multiturn": True,
+    }))
+    out = tmp_path / "results.json"
+    main(["run", "--endpoint", server(tokens=4, prefix_cache=True), "--model", "mock",
+          "--config", str(cfg), "--out", str(out), "--no-html",
+          "--concurrency", "--cache", "--reasoning-effort", "none"])
+    assert [body["reasoning_effort"] for body in chats] == ["none"] * 6
+
+
 def test_invalid_config_effort(tmp_path):
     cfg = tmp_path / "config.json"
     cfg.write_text('{"reasoning_effort": 0}')

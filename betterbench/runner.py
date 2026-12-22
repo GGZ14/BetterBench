@@ -17,6 +17,7 @@ from .config import Config
 from .corpus import Prompt, nonce, with_nonce
 from .metrics import (paired_ci_halfwidth_pct, paired_compare,
                       required_pairs_for_mde)
+from .multiturn import make_session_turns, run_session
 from .prefill import make_prefill_messages
 
 
@@ -66,7 +67,8 @@ async def single_stream(endpoint: str, model: str,
 # --------------------------------------------------------------------------- #
 async def concurrency_sweep(endpoint: str, model: str,
                             corpus: dict[str, list[Prompt]], cfg: Config,
-                            log=print, api_key: str | None = None) -> list[dict]:
+                            log=print, max_ctx: int | None = None,
+                            api_key: str | None = None) -> list[dict]:
     # Blocking HTTP streams run one thread each (client.stream_chat ->
     # asyncio.to_thread), so the loop-owned executor must hold the whole
     # requested concurrency, not the CPU-sized default. asyncio.run() shuts
@@ -76,23 +78,72 @@ async def concurrency_sweep(endpoint: str, model: str,
     flat = [p for ps in corpus.values() for p in ps]
     rng = random.Random()
     out = []
+    multiturn = cfg.concurrency_multiturn
+    need = (cfg.cache_seed_tokens + cfg.cache_reply_max_tokens
+            + cfg.prefill_ctx_margin)
+    ctx_skip = (f"seed context exceeds max context {max_ctx} (needs ~{need} tok)"
+                if multiturn and max_ctx is not None and need > max_ctx else None)
+    if ctx_skip:
+        log(f"[concurrency] skip multiturn sweep: {ctx_skip}")
     for level in cfg.concurrency_levels:
-        log(f"[concurrency] level {level}: {cfg.concurrency_requests} requests")
+        # Multiturn mode counts conversations, not requests: `level` sessions
+        # converse at once, each advancing its own history sequentially. That
+        # is what an agent fleet does to a prefix cache, and the pressure the
+        # sessions put on each other's cache is part of what gets measured.
+        n_tasks = level if multiturn else cfg.concurrency_requests
+        planned = level * cfg.cache_turns if multiturn else n_tasks
+        if ctx_skip:
+            out.append({
+                "level": level, "requests": planned, "ok": 0, "wall_s": 0.0,
+                "aggregate_tps": 0.0, "ttft_ms": [], "decode_tps": [],
+                "tokens_per_update": [], "cached_tokens": [], "batched_runs": 0,
+                "sessions": level, "sessions_ok": 0, "skipped": ctx_skip,
+                "seed_ttft_ms": [], "replay_ttft_ms": [], "replay_hit_pct": [],
+            })
+            continue
+        log(f"[concurrency] level {level}: {n_tasks} "
+            f"{'sessions' if multiturn else 'requests'}")
         sem = asyncio.Semaphore(level)
         recs: list[RunResult] = []
+        # Multiturn splits by turn role within the session: the cold seed
+        # (turn 1 of every session) and the replay turns are different
+        # populations — pooling them makes TTFT p99 a seed-queueing number
+        # wearing a warm-latency label.
+        seeds: list[RunResult] = []
+        replays: list[RunResult] = []
+        sessions_ok = 0
         t0 = time.perf_counter()
 
         async def worker(idx: int):
+            nonlocal sessions_ok
             async with sem:
-                recs.append(await _one(endpoint, model, flat[idx % len(flat)],
-                                      cfg, rng, api_key))
+                if multiturn:
+                    rs, stopped = await run_session(
+                        endpoint, model,
+                        make_session_turns(cfg.cache_seed_tokens, nonce(rng),
+                                           cfg.cache_turns, rng),
+                        cfg, api_key=api_key, prompt_id_prefix=f"c{idx}")
+                    if stopped:
+                        log(f"  ! concurrency level {level} session {idx + 1}: "
+                            f"{stopped}")
+                    else:
+                        sessions_ok += 1
+                    recs.extend(rs)
+                    if rs:
+                        seeds.append(rs[0])
+                        replays.extend(rs[1:])
+                else:
+                    recs.append(await _one(endpoint, model, flat[idx % len(flat)],
+                                          cfg, rng, api_key))
 
-        await asyncio.gather(*(worker(i) for i in range(cfg.concurrency_requests)))
+        await asyncio.gather(*(worker(i) for i in range(n_tasks)))
         wall = time.perf_counter() - t0
         ok = [r for r in recs if r.ok]
         comp = sum((r.completion_tokens or 0) for r in ok)
-        out.append({
-            "level": level, "requests": len(recs), "ok": len(ok), "wall_s": wall,
+        row = {
+            "level": level,
+            "requests": planned if multiturn else len(recs),
+            "ok": len(ok), "wall_s": wall,
             "aggregate_tps": (comp / wall) if wall else 0.0,
             "ttft_ms": [r.ttft_ms for r in ok if r.ttft_ms],
             "decode_tps": [r.decode_tps for r in ok if r.decode_tps],
@@ -104,7 +155,23 @@ async def concurrency_sweep(endpoint: str, model: str,
             "cached_tokens": [r.cached_tokens for r in ok
                               if r.cached_tokens is not None],
             "batched_runs": sum(1 for r in ok if r.chunk_token_mismatch),
-        })
+        }
+        if multiturn:
+            # Hit needs the prompt denominator the pooled row never stored;
+            # precompute it per replay turn (None when unreported, dropped).
+            row.update({
+                "sessions": level,
+                "sessions_ok": sessions_ok,
+                "seed_ttft_ms": [r.ttft_ms for r in seeds
+                                 if r.ok and r.ttft_ms],
+                "replay_ttft_ms": [r.ttft_ms for r in replays
+                                   if r.ok and r.ttft_ms],
+                "replay_hit_pct": [r.cached_tokens / r.prompt_tokens
+                                   for r in replays
+                                   if r.ok and r.cached_tokens is not None
+                                   and r.prompt_tokens],
+            })
+        out.append(row)
     return out
 
 

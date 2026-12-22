@@ -226,17 +226,32 @@ def single_rows(results: dict) -> list[dict]:
 
 
 def concurrency_rows(results: dict) -> list[dict]:
-    """Per-level concurrency rows. Shared by the markdown and HTML reports."""
+    """Per-level concurrency rows. Shared by the markdown and HTML reports.
+
+    In multiturn mode the TTFT columns describe the replay turns only: the
+    cold seed turn of each session is a different population (full prefill,
+    and queued behind the other sessions' seeds), recorded separately as
+    `seed_ttft_p50`. Pooling them made p99 a seed-queueing artifact. The
+    seed list is empty only when every session failed its first turn, in
+    which case there are no replay turns to prefer and the pool stands."""
     rows = []
     for s in results.get("concurrency", []):
-        td = summarize(s.get("ttft_ms", []))
+        multiturn = "replay_ttft_ms" in s
+        ttfts = s.get("replay_ttft_ms") if multiturn and s.get("replay_ttft_ms") \
+            else s.get("ttft_ms", [])
+        td = summarize(ttfts)
         dd = summarize(s.get("decode_tps", []))
+        sd = summarize(s.get("seed_ttft_ms", []))
+        hd = summarize(s.get("replay_hit_pct", []))
         rows.append({
             "level": s["level"], "ok": s["ok"], "requests": s["requests"],
             "aggregate_tps": s["aggregate_tps"],
             "ttft_p50": td.median, "ttft_p99": td.p99, "decode_med": dd.median,
             "ttft_n": td.n,
             "ttft_p99_ok": enough_samples_for_percentile(td.n, 99),
+            "multiturn": multiturn, "sessions": s.get("sessions"),
+            "seed_ttft_p50": sd.median if sd.n else None,
+            "replay_hit_med": hd.median if hd.n else None,
         })
     return rows
 
@@ -261,6 +276,42 @@ def prefill_rows(results: dict) -> list[dict]:
     return rows
 
 
+def cache_rows(results: dict) -> list[dict]:
+    """Per-turn rows of the multi-turn prefix-cache sweep, pooled across
+    sessions. Turn 1 is the cold seed; every later turn replays the history,
+    so its `hit_med` is the server's reuse and `noncached_med` — (prompt −
+    cached) ÷ TTFT — the prefill it actually did. `reported` is False when no
+    turn carried `cached_tokens`: the server does not say, and the honest
+    answer is None across the board, not a column of zeroes."""
+    sec = results.get("cache") or {}
+    by_turn: dict[int, list[dict]] = {}
+    for s in sec.get("sessions", []):
+        for t in s.get("turns", []):
+            by_turn.setdefault(t["turn"], []).append(t)
+    rows = []
+    for turn in sorted(by_turn):
+        ts = by_turn[turn]
+        pt = summarize([t["prompt_tokens"] for t in ts if t.get("prompt_tokens")])
+        ct = summarize([t["cached_tokens"] for t in ts
+                        if t.get("cached_tokens") is not None])
+        hit = summarize([t["hit_pct"] for t in ts if t.get("hit_pct") is not None])
+        tt = summarize([t["ttft_ms"] for t in ts if t.get("ttft_ms")])
+        nc = summarize([t["noncached_tps"] for t in ts
+                        if t.get("noncached_tps") is not None],
+                       rate_like=True)
+        ttfts = [t["ttft_ms"] for t in ts if t.get("ttft_ms")]
+        rows.append({
+            "turn": turn + 1, "n": len(ts),
+            "prompt_med": pt.median, "cached_med": ct.median if ct.n else None,
+            "hit_med": hit.median if hit.n else None, "reported": ct.n > 0,
+            "ttft_p50": tt.median,
+            "ttft_lo": min(ttfts) if ttfts else None,
+            "ttft_hi": max(ttfts) if ttfts else None,
+            "noncached_med": nc.median if nc.n else None,
+        })
+    return rows
+
+
 def combined_score(results: dict, rows: list[dict] | None = None) -> dict | None:
     """Weighted combined single-stream score, or None if there are no rows."""
     rows = single_rows(results) if rows is None else rows
@@ -269,15 +320,21 @@ def combined_score(results: dict, rows: list[dict] | None = None) -> dict | None
 
 PHASE_SECTIONS = (("single_stream", "decode"), ("prefill", "prefill"),
                   ("concurrency", "concurrency"))
+DEFAULT_PHASES = tuple(label for _, label in PHASE_SECTIONS)
 
 
 def phases_present(results: dict) -> list[str]:
     """Which measured phases this result actually carries.
 
     Read off the sections themselves, not the config, so a file written before
-    phase selection existed reports what is in it.
+    phase selection existed reports what is in it. `cache` rides along when
+    present but is not in `PHASE_SECTIONS`: it is opt-in, so its absence is
+    the ordinary complete run, not a partial one worth a caveat chip.
     """
-    return [label for key, label in PHASE_SECTIONS if results.get(key)]
+    out = [label for key, label in PHASE_SECTIONS if results.get(key)]
+    if results.get("cache"):
+        out.append("cache")
+    return out
 
 
 def cache_hits(results: dict) -> int:
@@ -286,10 +343,17 @@ def cache_hits(results: dict) -> int:
     A nonzero count on a run that claims a cold cache means the numbers are cache
     lookups, not prompt processing — the one thing that silently fakes a benchmark
     on a lane with a persistent prefix-cache tier. Zero, or the server not
-    reporting it at all, is the honest result."""
+    reporting it at all, is the honest result.
+
+    Two exclusions, both by-design-warm: the multi-turn `cache` section is a
+    prefix-cache probe (warning about its hits would warn about its own
+    purpose), and so are the concurrency rows in multiturn mode, which replay
+    conversation history on every turn."""
     n = sum(1 for recs in results.get("single_stream", {}).values()
             for r in recs if r.get("cached_tokens"))
-    for key in ("concurrency", "prefill"):
+    keys = ["prefill"] if results.get("config", {}).get("concurrency_multiturn") \
+        else ["concurrency", "prefill"]
+    for key in keys:
         n += sum(1 for row in results.get(key, [])
                  for c in row.get("cached_tokens", []) if c)
     return n
@@ -316,7 +380,7 @@ def render_markdown(results: dict) -> str:
     if hits:
         bits.append(f"**⚠️ {hits} requests served from the server's prefix cache — "
                     f"these numbers are not cold**")
-    if len(phases) < len(PHASE_SECTIONS):
+    if tuple(phases) != DEFAULT_PHASES:
         bits.append(f"**phases**: {', '.join(phases) or 'none'}")
     L.append("  ·  ".join(bits))
     notes = fp.get("notes") or {}
@@ -406,13 +470,32 @@ def render_markdown(results: dict) -> str:
 
     sweep = results.get("concurrency", [])
     if sweep:
+        crows = concurrency_rows(results)
+        mt_mode = any(c["multiturn"] for c in crows)
         L.append("## Concurrency sweep\n")
-        L.append("| level | ok/req | aggregate t/s | TTFT p50 | TTFT p99 | per-req decode t/s (med) |")
-        L.append("|--:|--:|--:|--:|--:|--:|")
-        for c in concurrency_rows(results):
-            L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
-                     f"{c['aggregate_tps']:.1f} | {_fmt(c['ttft_p50'])} | "
-                     f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | {_fmt(c['decode_med'])} |")
+        if mt_mode:
+            L.append("*Multiturn mode: `req` counts the turns of `level` "
+                     "simultaneous multi-turn conversations (one session per "
+                     "level slot), replaying history every turn. TTFT columns "
+                     "are the replay turns only; each session's cold seed "
+                     "turn is reported separately — pooling them made p99 a "
+                     "seed-queueing number.*\n")
+            L.append("| level | ok/req | aggregate t/s | replay TTFT p50 | replay TTFT p99 | seed TTFT p50 | replay hit (med) | per-req decode t/s (med) |")
+            L.append("|--:|--:|--:|--:|--:|--:|--:|--:|")
+            for c in crows:
+                hit = f"{c['replay_hit_med'] * 100:.0f}%" \
+                    if c["replay_hit_med"] is not None else "—"
+                L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
+                         f"{c['aggregate_tps']:.1f} | {_fmt(c['ttft_p50'])} | "
+                         f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | "
+                         f"{_fmt(c['seed_ttft_p50'])} | {hit} | {_fmt(c['decode_med'])} |")
+        else:
+            L.append("| level | ok/req | aggregate t/s | TTFT p50 | TTFT p99 | per-req decode t/s (med) |")
+            L.append("|--:|--:|--:|--:|--:|--:|")
+            for c in crows:
+                L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
+                         f"{c['aggregate_tps']:.1f} | {_fmt(c['ttft_p50'])} | "
+                         f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | {_fmt(c['decode_med'])} |")
         L.append("")
 
     prefill = results.get("prefill", [])
@@ -438,6 +521,45 @@ def render_markdown(results: dict) -> str:
                      f"context window{ctx_txt}; raise it or pass `--max-model-len` to bench "
                      f"deeper.*")
         L.append("")
+
+    cache = results.get("cache") or {}
+    if cache:
+        mt = cache_rows(results)
+        L.append("## Multi-turn prefix cache\n")
+        if cache.get("skipped") and not mt:
+            L.append(f"*Skipped — {cache['skipped']}.*\n")
+        else:
+            n_sess = len(cache.get("sessions") or [])
+            L.append(f"{n_sess} conversations of up to {cache.get('turns')} turns, each "
+                     f"on ~{cache.get('seed_tokens')} tokens of fresh context. Every "
+                     "turn replays the full history — including the server's own "
+                     "replies — so from turn 2 on the request is a prefix-cache "
+                     "probe. **hit** is the share of prompt tokens the server "
+                     "reused; **noncached PP t/s** is (prompt − cached) ÷ TTFT "
+                     "(on warm turns with small uncached deltas, fixed per-turn "
+                     "overhead dominates TTFT).\n")
+            reported = any(r["reported"] for r in mt)
+            if mt:
+                L.append("| turn | sessions | prompt tok (med) | cached tok (med) | hit | TTFT p50 (ms) | noncached PP t/s |")
+                L.append("|--:|--:|--:|--:|--:|--:|--:|")
+                for r in mt:
+                    cached = _fmt0(r["cached_med"]) if reported else "—"
+                    hit = f"{r['hit_med'] * 100:.0f}%" if reported and r["hit_med"] is not None else "—"
+                    L.append(f"| {r['turn']} | {r['n']} | {_fmt0(r['prompt_med'])} | {cached} | "
+                             f"{hit} | {_fmt(r['ttft_p50'])} | {_fmt(r['noncached_med'])} |")
+            if cache.get("skipped"):
+                L.append(f"\n*Skipped — {cache['skipped']}.*")
+            if not reported and mt:
+                L.append("\n*This server does not report `cached_tokens`, so reuse "
+                         "cannot be attributed per turn — read the TTFT column instead: "
+                         "turns that keep replaying a cached prefix stop growing much "
+                         "slower than the cold turn-1 rate predicts.*")
+            stopped = [s for s in cache.get("sessions", []) if s.get("stopped")]
+            if stopped:
+                L.append(f"\n*{len(stopped)} of {len(cache.get('sessions', []))} "
+                         f"conversations ended early — first stop: "
+                         f"{stopped[0]['stopped']}.*")
+            L.append("")
 
     L.append("---")
     if sample_gate(results)["under_sampled"]:

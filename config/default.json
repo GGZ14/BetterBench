@@ -10,6 +10,12 @@
   "run_concurrency": true,
   "concurrency_levels": [1, 2, 4, 8],
   "concurrency_requests": 48,
+  "concurrency_multiturn": false,
+  "run_cache": false,
+  "cache_sessions": 4,
+  "cache_turns": 8,
+  "cache_seed_tokens": 4096,
+  "cache_reply_max_tokens": 128,
   "weights": {
     "code": 0.30, "reasoning": 0.20, "prose": 0.15,
     "json": 0.15, "file_edit": 0.10, "summarization": 0.10
