@@ -110,7 +110,7 @@ The orange banner is always on, for a reason: cross-file comparisons are
 **unpaired in time**, so drift between the two runs — thermal, cache-
 warmth, minutes or days apart — is indistinguishable from the change under
 test. For a verdict: run `betterbench ab`. The mismatch chips next to the
-banner — corpus version, sampling, host, `--note` values — flag which of the deltas
+banner — corpus version, sampling, reasoning effort, host, `--note` values — flag which of the deltas
 not to trust (a corpus-version mismatch means the prompts differed, so
 every Δ in that page is apples-to-oranges); a phase missing on one side
 shows as "not measured", never as zero.

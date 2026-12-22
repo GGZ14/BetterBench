@@ -47,7 +47,49 @@ def test_run_effort(server, tmp_path, chats, capsys, config, flags, expected):
     else:
         assert all(body["reasoning_effort"] == expected for body in chats)
         assert f"requested reasoning effort: {expected}" in html
+        assert html.index(f"requested reasoning effort: {expected}") < html.index("cold prefix cache")
         assert f"**requested reasoning effort**: {expected}" in markdown
+
+
+def test_gallery_and_pair_effort(tmp_path):
+    from betterbench.gallery import mismatch_chips, render_gallery, render_pair_page
+    from betterbench.html_report import render_html
+
+    def save(slug, config, cached_tokens=None):
+        d = tmp_path / slug
+        d.mkdir()
+        rec = {"ok": True, "category": "chat", "ttft_ms": 20.0,
+               "decode_tps": 50.0, "update_gaps_ms": [10.0, 10.0],
+               "completion_tokens": 3, "n_chunks": 3, "chunking": "per_token",
+               "cached_tokens": cached_tokens, "finish_reason": "stop"}
+        res = {"schema": 2, "corpus_version": "1.0",
+               "env": {"model": "mock", "endpoint": "http://127.0.0.1:0/v1",
+                       "host": "h"},
+               "config": {"greedy": True, "unique_nonce": True, **config},
+               "single_stream": {"chat": [rec, rec]}}
+        (d / "results.json").write_text(json.dumps(res))
+        return res
+
+    legacy = save("20261220-010000-legacy", {})
+    default = save("20261220-020000-default", {"reasoning_effort": None})
+    disabled = save("20261220-030000-none", {"reasoning_effort": "none"}, cached_tokens=16)
+    high = save("20261220-040000-high", {"reasoning_effort": "high"})
+
+    # HTML header keeps the two prefix-cache chips adjacent when cache hits occur.
+    cached_html = render_html(disabled)
+    assert (cached_html.index("requested reasoning effort: none")
+            < cached_html.index("cold prefix cache (nonce)")
+            < cached_html.index("2 from server prefix cache"))
+
+    gallery = render_gallery(tmp_path)
+    assert "requested reasoning effort: none" in gallery
+    assert "requested reasoning effort: high" in gallery
+    assert "requested reasoning effort: None" not in gallery
+
+    assert mismatch_chips(legacy, default) == []
+    assert mismatch_chips(default, disabled) == ["reasoning effort: — vs none"]
+    pair = render_pair_page(tmp_path, "20261220-030000-none", "20261220-040000-high")
+    assert "reasoning effort: none vs high" in pair
 
 
 def test_ab_effort(server, tmp_path, chats, capsys):

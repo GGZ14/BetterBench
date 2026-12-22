@@ -20,8 +20,9 @@ BANNER = ("cross-file compare is unpaired in time; for a drift-cancelled "
 
 
 def _make_run(root, slug, *, model, endpoint, greedy, temperature=0.7,
-             corpus="1.0", host="bench-host", notes=None, gpu=None,
-             categories=None, with_concurrency=False, with_prefill=False):
+             reasoning_effort=None, corpus="1.0", host="bench-host",
+             notes=None, gpu=None, categories=None, with_concurrency=False,
+             with_prefill=False):
     """Write `root/slug/results.json` in a minimal schema-2 shape and
     return `(path, results dict)`.
 
@@ -48,6 +49,7 @@ def _make_run(root, slug, *, model, endpoint, greedy, temperature=0.7,
                         else {"nvidia_smi": "NVIDIA A100 80GB"}),
                 "notes": notes or {}},
         "config": {"greedy": greedy, "temperature": temperature,
+                   "reasoning_effort": reasoning_effort,
                    "runs_per_category": 4,
                    "weights": {"prose": 0.2, "code": 0.2, "math": 0.2,
                                "json": 0.2, "reasoning": 0.1, "chat": 0.1}},
@@ -76,12 +78,13 @@ def test_mismatch_chips_flags_corpus_sampling_host_notes(tmp_path):
                      notes={"driver": "550.54", "rdma": "RoCEv2"},
                      gpu={"nvidia_smi": ["driver header", "NVIDIA A100"]})
     _, b = _make_run(tmp_path, "r-b", model="m", endpoint="e",
-                     greedy=False, corpus="1.1", host="node-b",
-                     notes={"driver": "552.12"},
+                     greedy=False, reasoning_effort="none", corpus="1.1",
+                     host="node-b", notes={"driver": "552.12"},
                      gpu={"nvidia_smi": "NVIDIA H100"})
     chips = mismatch_chips(a, b)
     assert "corpus v1.0 vs v1.1" in chips
     assert "greedy vs temp 0.7" in chips
+    assert "reasoning effort: — vs none" in chips
     assert "node-a vs node-b" in chips
     assert not any("NVIDIA" in c for c in chips)       # hardware is not compared
     assert any(c.startswith("driver:") for c in chips)  # a note value differs

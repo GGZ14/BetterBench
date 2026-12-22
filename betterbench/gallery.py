@@ -131,6 +131,8 @@ def run_manifest(e: RunEntry) -> dict:
              "corpus v" + str(res.get("corpus_version", "?"))]
     chips.append("greedy" if cfg.get("greedy")
                  else f"temp {cfg.get('temperature')}")
+    if cfg.get("reasoning_effort") is not None:
+        chips.append(f"requested reasoning effort: {cfg['reasoning_effort']}")
     chips.append("cold prefix cache (nonce)" if cfg.get("unique_nonce")
                  else "warm prefix cache")
     notes = env.get("notes")
@@ -184,9 +186,9 @@ def _sampling_label(res: dict) -> str:
 def mismatch_chips(a: dict, b: dict) -> list[str]:
     """The pair page's comparability band: what differs between the two
     `results.json` files, in this order — corpus version, sampling
-    (greedy vs temperature), host, and each `env.notes` key of the
-    union of both files whose value differs or is present on only one
-    side. Missing sides render as —. `[]` when everything matches.
+    (greedy vs temperature), reasoning effort, host, and each `env.notes`
+    key of the union of both files whose value differs or is present on
+    only one side. Missing sides render as —. `[]` when everything matches.
     Total: any pair of `results.json` dicts returns a list without
     raising (all lookups are `.get`).
     """
@@ -199,6 +201,10 @@ def mismatch_chips(a: dict, b: dict) -> list[str]:
     sb = _sampling_label(b)
     if sa != sb:
         chips.append(f"{sa} vs {sb}")
+    ra = (a.get("config") or {}).get("reasoning_effort")
+    rb = (b.get("config") or {}).get("reasoning_effort")
+    if ra != rb:
+        chips.append(f"reasoning effort: {_or_dash(ra)} vs {_or_dash(rb)}")
     ha = (a.get("env") or {}).get("host")
     hb = (b.get("env") or {}).get("host")
     if ha != hb:
