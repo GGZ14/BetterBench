@@ -76,6 +76,8 @@ def _header(results, cfg, env, data=None) -> str:
     ]
     if cfg.get("greedy") or cfg.get("temperature") is not None:
         chips.insert(2, _chip(_esc(sampling)))
+    if cfg.get("reasoning_effort") is not None:
+        chips.insert(-1, _chip(f"requested reasoning effort: {_esc(cfg['reasoning_effort'])}"))
     hits = cache_hits(results)
     if hits:
         chips.append(_chip(f"\u26a0\ufe0f {hits} from server prefix cache \u2014 not cold",

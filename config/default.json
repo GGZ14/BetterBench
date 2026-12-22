@@ -3,6 +3,7 @@
   "top_p": 0.95,
   "top_k": 20,
   "greedy": false,
+  "reasoning_effort": null,
   "warmup": 3,
   "runs_per_category": 20,
   "unique_nonce": true,

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import CORPUS_VERSION, RESULTS_SCHEMA, __version__
 from .client import get_model_info
-from .config import Config
+from .config import REASONING_EFFORTS, Config
 from .corpus import load_corpus
 from .env import content_hash, fingerprint
 from .metrics import paired_compare
@@ -53,6 +53,8 @@ def _load(cfg_path, overrides: dict) -> Config:
     for k, v in overrides.items():
         if v is not None and hasattr(cfg, k):
             setattr(cfg, k, v)
+    if cfg.reasoning_effort is not None and cfg.reasoning_effort not in REASONING_EFFORTS:
+        sys.exit(f"reasoning_effort must be null or one of {', '.join(REASONING_EFFORTS)}")
     return cfg
 
 
@@ -155,6 +157,7 @@ def cmd_run(args):
     cfg = _load(args.config, {
         "runs_per_category": passes, "warmup": warmup,
         "greedy": args.greedy or None,
+        "reasoning_effort": args.reasoning_effort,
         "seed": args.seed, "max_model_len": args.max_model_len,
         "cache_turns": args.cache_turns, "cache_sessions": args.cache_sessions,
         "cache_seed_tokens": args.cache_seed_tokens,
@@ -284,6 +287,7 @@ def cmd_ab(args):
     key_b = _api_key(args.api_key_b)
     cfg = _load(args.config, {
         "greedy": True if not args.sampled else None,   # A/B defaults to greedy
+        "reasoning_effort": args.reasoning_effort,
         "target_mde_pct": args.mde, "ab_max_pairs": args.max_pairs, "seed": args.seed,
     })
     corpus = load_corpus(args.corpus, args.categories)
@@ -458,6 +462,11 @@ def main(argv=None):
                          "under $BETTERBENCH_HOME (default ~/.betterbench)/runs/ "
                          "(ab.json)")
     ab.set_defaults(func=cmd_ab)
+
+    for command in (r, ab):
+        command.add_argument("--reasoning-effort", choices=REASONING_EFFORTS,
+                             help="request a reasoning effort for every chat completion "
+                                  "(uses the server default unless set here or in --config)")
 
     cmp = sub.add_parser("compare", help="offline compare two results.json", parents=[common])
     cmp.add_argument("results", nargs="*", metavar="RESULT_JSON",

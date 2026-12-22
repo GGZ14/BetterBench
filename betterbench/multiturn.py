@@ -68,6 +68,8 @@ async def run_session(endpoint: str, model: str, asks: list[dict],
     rejection, any other request error, or the last turn."""
     msgs: list[dict] = []
     out: list[RunResult] = []
+    extra = ({"reasoning_effort": cfg.reasoning_effort}
+             if cfg.reasoning_effort is not None else None)
     for k, ask in enumerate(asks):
         msgs = msgs + [ask]
         # Greedy like the prefill sweep: the turn measures replayed-prefix
@@ -77,7 +79,7 @@ async def run_session(endpoint: str, model: str, asks: list[dict],
                               temperature=0.0, top_p=cfg.top_p, top_k=cfg.top_k,
                               seed=cfg.seed, category="cache",
                               prompt_id=f"{prompt_id_prefix}t{k}",
-                              capture_text=True,
+                              extra_body=extra, capture_text=True,
                               timeout=cfg.timeout_s, api_key=api_key)
         if not r.ok:
             if is_context_length_error(r.error):
