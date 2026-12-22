@@ -110,7 +110,7 @@ The orange banner is always on, for a reason: cross-file comparisons are
 **unpaired in time**, so drift between the two runs — thermal, cache-
 warmth, minutes or days apart — is indistinguishable from the change under
 test. For a verdict: run `betterbench ab`. The mismatch chips next to the
-banner — corpus version, sampling, host, `--note` values — flag which of the deltas
+banner — corpus version, sampling, reasoning effort, host, `--note` values — flag which of the deltas
 not to trust (a corpus-version mismatch means the prompts differed, so
 every Δ in that page is apples-to-oranges); a phase missing on one side
 shows as "not measured", never as zero.
@@ -167,6 +167,13 @@ combined score, and a latency pair that depends on what the server actually stre
   as one update. Tokens that arrive together
   in one network write have no time *between* them, so BetterBench reports the gap it
   measured rather than inventing a per-token number. p99 is the stutter.
+
+**Reasoning effort** — use `--reasoning-effort none` with `run` or `ab` to ask the
+model to skip thinking. Other choices are `minimal`, `low`, `medium`, `high`, `xhigh`
+and `max`. Support varies by endpoint. The flag overrides `reasoning_effort` in
+the JSON config for every phase and both A/B endpoints. Reports show the requested
+level. To use the server default, omit the flag and leave the config value unset
+or `null`.
 
 **Reasoning / answer split** — on a thinking model, TTFT is time to the first *thinking*
 token, a wait nobody experiences. Where the split is detectable, the report adds the

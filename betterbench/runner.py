@@ -20,6 +20,12 @@ from .metrics import (paired_ci_halfwidth_pct, paired_compare,
 from .prefill import make_prefill_messages
 
 
+def _reasoning_body(cfg: Config) -> dict | None:
+    if cfg.reasoning_effort is None:
+        return None
+    return {"reasoning_effort": cfg.reasoning_effort}
+
+
 async def _one(endpoint: str, model: str, p: Prompt, cfg: Config,
                rng: random.Random, api_key: str | None = None) -> RunResult:
     msgs = with_nonce(p.messages, nonce(rng)) if cfg.unique_nonce else p.messages
@@ -28,7 +34,7 @@ async def _one(endpoint: str, model: str, p: Prompt, cfg: Config,
         max_tokens=p.max_tokens, temperature=cfg.effective_temp(),
         top_p=cfg.top_p, top_k=cfg.top_k, seed=cfg.seed,
         category=p.category, prompt_id=p.id, timeout=cfg.timeout_s,
-        api_key=api_key)
+        api_key=api_key, extra_body=_reasoning_body(cfg))
 
 
 # --------------------------------------------------------------------------- #
@@ -151,6 +157,7 @@ async def prefill_sweep(endpoint: str, model: str, cfg: Config, log=print,
                                      max_tokens=cfg.prefill_max_tokens, temperature=0.0,
                                      top_p=cfg.top_p, top_k=cfg.top_k, seed=cfg.seed,
                                      category="prefill", prompt_id=f"pp{depth}",
+                                     extra_body=_reasoning_body(cfg),
                                      timeout=cfg.timeout_s, api_key=api_key)
 
         rejected = False
@@ -211,7 +218,7 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
         r = await stream_chat(ep, model, msgs, max_tokens=p.max_tokens,
                              temperature=cfg.effective_temp(), top_p=cfg.top_p,
                              top_k=cfg.top_k, seed=cfg.seed, timeout=cfg.timeout_s,
-                             api_key=key)
+                             api_key=key, extra_body=_reasoning_body(cfg))
         if not r.ok:
             # A pair only counts when BOTH calls succeed, so a mis-keyed
             # endpoint 401s every call and the sweep would otherwise end as a
