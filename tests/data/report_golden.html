@@ -686,9 +686,10 @@ function lines(b, W, o) {
   /* end labels: value, plus the series name when there are several; a label
      that would collide is dropped (the legend still names every series) */
   const placed = [];
-  S.map((s, k) => ({ s, k, v: s.v[n - 1] })).filter(e => has(e.v))
-    .sort((a, b) => b.v - a.v).forEach(e => {
-      const y = Yfor(e.s)(e.v), need = multi ? 26 : 14;
+  S.map((s, k) => ({ s, k, v: s.v[n - 1], y: has(s.v[n - 1]) ? Yfor(s)(s.v[n - 1]) : 0 }))
+    .filter(e => has(e.v))
+    .sort((a, b) => a.y - b.y).forEach(e => {
+      const y = e.y, need = multi ? 26 : 14;
       if (placed.some(py => Math.abs(py - y) < need)) return;
       placed.push(y);
       svg.appendChild(el("text", { x: endX, y: y + 4, class: "endlab" }, ends[e.k]));

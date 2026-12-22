@@ -296,7 +296,8 @@ def cache_rows(results: dict) -> list[dict]:
                         if t.get("cached_tokens") is not None])
         hit = summarize([t["hit_pct"] for t in ts if t.get("hit_pct") is not None])
         tt = summarize([t["ttft_ms"] for t in ts if t.get("ttft_ms")])
-        nc = summarize([t["noncached_tps"] for t in ts if t.get("noncached_tps")],
+        nc = summarize([t["noncached_tps"] for t in ts
+                        if t.get("noncached_tps") is not None],
                        rate_like=True)
         ttfts = [t["ttft_ms"] for t in ts if t.get("ttft_ms")]
         rows.append({
@@ -319,6 +320,7 @@ def combined_score(results: dict, rows: list[dict] | None = None) -> dict | None
 
 PHASE_SECTIONS = (("single_stream", "decode"), ("prefill", "prefill"),
                   ("concurrency", "concurrency"))
+DEFAULT_PHASES = tuple(label for _, label in PHASE_SECTIONS)
 
 
 def phases_present(results: dict) -> list[str]:
@@ -363,14 +365,8 @@ def render_markdown(results: dict) -> str:
     cfg = results.get("config", {})
     phases = phases_present(results)
     L.append(f"# BetterBench report\n")
-    # The serving artifact's file (probed basename) names the quant/variant
-    # the served id leaves ambiguous; the id stays as provenance beside it.
-    model_disp = fp.get("model_file") or fp.get("model", "?")
-    model_txt = f"`{model_disp}`"
-    if fp.get("model_file") and fp.get("model") and fp["model"] != model_disp:
-        model_txt += f" (served `{fp['model']}`)"
     L.append(f"- **endpoint**: `{fp.get('endpoint','?')}`  ·  **model**: "
-             f"{model_txt}  ·  **host**: {fp.get('host','?')}")
+             f"`{fp.get('model','?')}`  ·  **host**: {fp.get('host','?')}")
     bits = [f"- **corpus**: v{results.get('corpus_version','?')}",
             f"**sampling**: {'greedy' if cfg.get('greedy') else 'temp '+str(cfg.get('temperature'))}"]
     if cfg.get("reasoning_effort") is not None:
@@ -384,7 +380,7 @@ def render_markdown(results: dict) -> str:
     if hits:
         bits.append(f"**⚠️ {hits} requests served from the server's prefix cache — "
                     f"these numbers are not cold**")
-    if len(phases) < len(PHASE_SECTIONS):
+    if tuple(phases) != DEFAULT_PHASES:
         bits.append(f"**phases**: {', '.join(phases) or 'none'}")
     L.append("  ·  ".join(bits))
     notes = fp.get("notes") or {}
@@ -529,36 +525,41 @@ def render_markdown(results: dict) -> str:
     cache = results.get("cache") or {}
     if cache:
         mt = cache_rows(results)
-        n_sess = len(cache.get("sessions") or [])
         L.append("## Multi-turn prefix cache\n")
-        L.append(f"{n_sess} conversations of up to {cache.get('turns')} turns, each "
-                 f"on ~{cache.get('seed_tokens')} tokens of fresh context. Every "
-                 "turn replays the full history — including the server's own "
-                 "replies — so from turn 2 on the request is a prefix-cache "
-                 "probe. **hit** is the share of prompt tokens the server "
-                 "reused; **noncached PP t/s** is (prompt − cached) ÷ TTFT, the "
-                 "prefill it actually did.\n")
-        reported = any(r["reported"] for r in mt)
-        L.append("| turn | sessions | prompt tok (med) | cached tok (med) | hit | TTFT p50 (ms) | noncached PP t/s |")
-        L.append("|--:|--:|--:|--:|--:|--:|--:|")
-        for r in mt:
-            cached = _fmt0(r["cached_med"]) if reported else "—"
-            hit = f"{r['hit_med'] * 100:.0f}%" if reported and r["hit_med"] is not None else "—"
-            L.append(f"| {r['turn']} | {r['n']} | {_fmt0(r['prompt_med'])} | {cached} | "
-                     f"{hit} | {_fmt(r['ttft_p50'])} | {_fmt(r['noncached_med'])} |")
-        if cache.get("skipped"):
-            L.append(f"\n*Skipped — {cache['skipped']}.*")
-        if not reported and mt:
-            L.append("\n*This server does not report `cached_tokens`, so reuse "
-                     "cannot be attributed per turn — read the TTFT column instead: "
-                     "turns that keep replaying a cached prefix stop growing much "
-                     "slower than the cold turn-1 rate predicts.*")
-        stopped = [s for s in cache.get("sessions", []) if s.get("stopped")]
-        if stopped:
-            L.append(f"\n*{len(stopped)} of {len(cache.get('sessions', []))} "
-                     f"conversations ended early — first stop: "
-                     f"{stopped[0]['stopped']}.*")
-        L.append("")
+        if cache.get("skipped") and not mt:
+            L.append(f"*Skipped — {cache['skipped']}.*\n")
+        else:
+            n_sess = len(cache.get("sessions") or [])
+            L.append(f"{n_sess} conversations of up to {cache.get('turns')} turns, each "
+                     f"on ~{cache.get('seed_tokens')} tokens of fresh context. Every "
+                     "turn replays the full history — including the server's own "
+                     "replies — so from turn 2 on the request is a prefix-cache "
+                     "probe. **hit** is the share of prompt tokens the server "
+                     "reused; **noncached PP t/s** is (prompt − cached) ÷ TTFT "
+                     "(on warm turns with small uncached deltas, fixed per-turn "
+                     "overhead dominates TTFT).\n")
+            reported = any(r["reported"] for r in mt)
+            if mt:
+                L.append("| turn | sessions | prompt tok (med) | cached tok (med) | hit | TTFT p50 (ms) | noncached PP t/s |")
+                L.append("|--:|--:|--:|--:|--:|--:|--:|")
+                for r in mt:
+                    cached = _fmt0(r["cached_med"]) if reported else "—"
+                    hit = f"{r['hit_med'] * 100:.0f}%" if reported and r["hit_med"] is not None else "—"
+                    L.append(f"| {r['turn']} | {r['n']} | {_fmt0(r['prompt_med'])} | {cached} | "
+                             f"{hit} | {_fmt(r['ttft_p50'])} | {_fmt(r['noncached_med'])} |")
+            if cache.get("skipped"):
+                L.append(f"\n*Skipped — {cache['skipped']}.*")
+            if not reported and mt:
+                L.append("\n*This server does not report `cached_tokens`, so reuse "
+                         "cannot be attributed per turn — read the TTFT column instead: "
+                         "turns that keep replaying a cached prefix stop growing much "
+                         "slower than the cold turn-1 rate predicts.*")
+            stopped = [s for s in cache.get("sessions", []) if s.get("stopped")]
+            if stopped:
+                L.append(f"\n*{len(stopped)} of {len(cache.get('sessions', []))} "
+                         f"conversations ended early — first stop: "
+                         f"{stopped[0]['stopped']}.*")
+            L.append("")
 
     L.append("---")
     if sample_gate(results)["under_sampled"]:

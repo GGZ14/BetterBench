@@ -472,9 +472,15 @@ async def stream_chat(base_url: str, model: str, messages: list[dict],
     return await asyncio.to_thread(stream_chat_sync, base_url, model, messages, **kwargs)
 
 
-def _model_entry(base_url: str, model: str, timeout: float,
-                 api_key: str | None) -> dict | None:
-    """The /v1/models entry for `model` (or the first listed), else None."""
+def get_model_context(base_url: str, model: str,
+                      timeout: float = 5.0, api_key: str | None = None) -> int | None:
+    """Best-effort probe of the model's max context window via GET /v1/models.
+
+    vLLM (and several other OpenAI-compatible servers) expose `max_model_len`
+    per model entry. Returns the length in tokens, or None if unavailable — in
+    which case the caller falls back to runtime detection of context-length
+    errors. Never raises.
+    """
     url = base_url.rstrip("/") + "/models"
     u = urllib.parse.urlparse(url)
     ConnCls = (http.client.HTTPSConnection if u.scheme == "https"
@@ -495,45 +501,13 @@ def _model_entry(base_url: str, model: str, timeout: float,
     data = obj.get("data") or []
     if not data:
         return None
-    return next((m for m in data if m.get("id") == model), data[0])
-
-
-def get_model_info(base_url: str, model: str,
-                   timeout: float = 5.0, api_key: str | None = None
-                   ) -> tuple[int | None, str | None]:
-    """Best-effort probe via GET /v1/models: (max context, model file).
-
-    Context: vLLM (and several other OpenAI-compatible servers) expose
-    `max_model_len` per entry; None means unavailable and the caller falls
-    back to runtime detection of context-length errors.
-
-    Model file: the basename of the entry's `root` — the artifact actually
-    served, quant and variant included, where the served `id` is often just
-    a family name shared by every quant. Basename only: the full path is
-    host layout (username, directories) that has no place in a published
-    report. None when the server exposes no root. Never raises.
-    """
-    entry = _model_entry(base_url, model, timeout, api_key)
-    if not entry:
-        return None, None
-    ctx = None
+    entry = next((m for m in data if m.get("id") == model), data[0])
     for key in ("max_model_len", "max_context_length", "context_length",
                 "max_seq_len", "context_window"):
         v = entry.get(key)
         if isinstance(v, int) and v > 0:
-            ctx = v
-            break
-    root = entry.get("root")
-    base = None
-    if isinstance(root, str) and root.strip():
-        base = root.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or None
-    return ctx, base
-
-
-def get_model_context(base_url: str, model: str,
-                      timeout: float = 5.0, api_key: str | None = None) -> int | None:
-    """The model's max context window in tokens, or None (see get_model_info)."""
-    return get_model_info(base_url, model, timeout=timeout, api_key=api_key)[0]
+            return v
+    return None
 
 
 def is_context_length_error(err: str | None) -> bool:

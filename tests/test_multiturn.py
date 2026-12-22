@@ -168,11 +168,47 @@ def test_cache_phase_runs_only_itself_and_the_mock_cache_shows(server, tmp_path)
 
 
 def test_sweep_skips_when_the_seed_cannot_fit(server, tmp_path):
-    """Default seed 4096 tok against a 1000-tok model: skipped up front, the
-    same way an over-deep prefill depth is, instead of HTTP 400s mid-sweep."""
+    """Default seed 4096 tok (+ 128 reply + 256 margin = 4480) against a
+    1000-tok model: skipped up front, the same way an over-deep prefill depth
+    is, instead of HTTP 400s mid-sweep — and both reports explain why."""
+    from betterbench.html_report import render_html
     res = _run(server(max_ctx=1000), tmp_path, "--cache",
                cfg={"cache_sessions": 1, "cache_turns": 2})
-    assert res["cache"]["skipped"] and res["cache"]["sessions"] == []
+    assert "4480" in res["cache"]["skipped"]
+    assert res["cache"]["sessions"] == []
+    md = render_markdown(res)
+    assert "*Skipped — seed context exceeds max context 1000" in md
+    assert "| turn |" not in md                # no empty 0-row markdown table
+    page = render_html(res)
+    assert "Multi-turn prefix cache · skipped" in page
+    assert "<em>skipped</em>" in page
+
+
+def test_unreported_cache_chart_omits_hit_legend_and_title(server, tmp_path):
+    """When cached_tokens is absent, the hit line isn't drawn, so neither the
+    card title nor the legend claims a hit-rate series."""
+    from betterbench.html_report import render_html
+    res = _run(server(prefix_cache=False), tmp_path, "--cache", cfg=FAST_CACHE)
+    page = render_html(res)
+    assert "Time to first token by turn" in page
+    assert "Time to first token and cache hit rate by turn" not in page
+    assert "cache hit %" not in page
+    assert "~97%" not in page
+
+
+def test_with_cache_appends_cache_to_default_phases_and_keeps_phase_chip(
+        server, tmp_path):
+    from betterbench.html_report import render_html
+    res = _run(server(prefix_cache=True, tokens=4), tmp_path,
+               "--categories", "chat", "--with-cache", cfg=FAST_CACHE)
+    assert [s for s in ("single_stream", "prefill", "concurrency", "cache")
+            if s in res] == ["single_stream", "prefill", "concurrency", "cache"]
+    assert "**phases**: decode, prefill, concurrency, cache" in render_markdown(res)
+    # A partial 2-phase + cache run (3 sections total) still gets the phases chip.
+    partial = dict(res)
+    del partial["concurrency"]
+    assert "**phases**: decode, prefill, cache" in render_markdown(partial)
+    assert "phases: decode, prefill, cache" in render_html(partial)
 
 
 def test_sweep_stops_early_once_every_seed_is_rejected(monkeypatch):
@@ -194,11 +230,15 @@ def test_sweep_stops_early_once_every_seed_is_rejected(monkeypatch):
 
 
 def test_concurrency_multiturn_runs_one_session_per_slot(server, tmp_path):
+    empty_corpus = tmp_path / "empty-corpus"
+    empty_corpus.mkdir()
     res = _run(server(prefix_cache=True), tmp_path, "--concurrency",
+               "--corpus", str(empty_corpus),
                cfg={**FAST_CACHE, "concurrency_multiturn": True})
     level = res["concurrency"][0]
     assert level["requests"] == 2 * 3      # level slots × turns, replayed
     assert level["ok"] == level["requests"]
+    assert level["sessions_ok"] == 2
     assert any(c for c in level["cached_tokens"]), "replayed turns must hit"
     md = render_markdown(res)
     assert "simultaneous multi-turn" in md
@@ -209,6 +249,63 @@ def test_concurrency_multiturn_runs_one_session_per_slot(server, tmp_path):
     assert len(level["replay_ttft_ms"]) == 4
     assert level["replay_hit_pct"] and all(h > 0.5 for h in level["replay_hit_pct"])
     assert "seed TTFT p50" in md and "replay hit (med)" in md
+
+
+def test_concurrency_multiturn_counts_and_logs_failed_sessions(monkeypatch):
+    from betterbench import runner
+    calls = 0
+
+    async def fake_session(endpoint, model, asks, cfg, **kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return [_ok_turn()], "turn 2 failed: HTTP 503: overloaded"
+        return [_ok_turn(), _ok_turn(), _ok_turn()], None
+
+    monkeypatch.setattr(runner, "run_session", fake_session)
+    cfg = Config(concurrency_levels=[2], concurrency_multiturn=True,
+                 cache_turns=3, cache_seed_tokens=64)
+    logs: list[str] = []
+    [row] = asyncio.run(runner.concurrency_sweep("http://x/v1", "m", {}, cfg,
+                                                 log=logs.append))
+    assert row["requests"] == 6
+    assert row["ok"] == 4                      # 1 + 3, never reported as 4/4
+    assert row["sessions_ok"] == 1
+    assert any("503" in line for line in logs)
+
+
+def test_concurrency_multiturn_skips_when_seed_exceeds_max_ctx():
+    from betterbench import runner
+    cfg = Config(concurrency_levels=[2, 4], concurrency_multiturn=True,
+                 cache_turns=3, cache_seed_tokens=4096)
+    logs: list[str] = []
+    rows = asyncio.run(runner.concurrency_sweep("http://x/v1", "m", {}, cfg,
+                                                log=logs.append, max_ctx=1000))
+    assert [r["ok"] for r in rows] == [0, 0]
+    assert [r["requests"] for r in rows] == [6, 12]
+    assert all(r.get("skipped") for r in rows)
+    assert any("skip multiturn sweep" in line for line in logs)
+
+
+def test_gallery_and_mismatch_chips_track_multiturn_concurrency(tmp_path):
+    from betterbench.gallery import mismatch_chips, render_gallery
+    for slug, mt in (("20261221-010000-single", False),
+                     ("20261221-020000-multi", True)):
+        d = tmp_path / slug
+        d.mkdir()
+        (d / "results.json").write_text(json.dumps({
+            "schema": 2, "corpus_version": "1.0",
+            "env": {"model": "m", "endpoint": "e", "host": "h"},
+            "config": {"greedy": True, "unique_nonce": True,
+                       "concurrency_multiturn": mt},
+            "concurrency": [{"level": 2, "ok": 4, "requests": 4,
+                             "aggregate_tps": 100.0, "ttft_ms": [20.0],
+                             "decode_tps": [50.0]}],
+        }))
+    assert "multiturn concurrency" in render_gallery(tmp_path)
+    a = json.loads((tmp_path / "20261221-010000-single/results.json").read_text())
+    b = json.loads((tmp_path / "20261221-020000-multi/results.json").read_text())
+    assert mismatch_chips(a, b) == ["concurrency: single-shot vs multiturn"]
 
 
 def test_concurrency_rows_prefers_replay_turns_for_ttft_in_multiturn_mode():

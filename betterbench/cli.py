@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from . import CORPUS_VERSION, RESULTS_SCHEMA, __version__
-from .client import get_model_info
+from .client import get_model_context
 from .config import REASONING_EFFORTS, Config
 from .corpus import load_corpus
 from .env import content_hash, fingerprint
@@ -120,9 +120,11 @@ def _phase_overrides(args) -> dict:
         sys.exit(f"{' and '.join(contradicted)} asked for and switched off in the "
                  f"same command — drop one.")
     if selected:
-        return {field: (name in selected) for name, field in PHASES.items()}
+        return {field: (name in selected or (name == "cache" and args.with_cache))
+                for name, field in PHASES.items()}
     return {"run_prefill": False if args.no_prefill else None,
-            "run_concurrency": False if args.no_concurrency else None}
+            "run_concurrency": False if args.no_concurrency else None,
+            "run_cache": True if args.with_cache else None}
 
 
 def _api_key(flag_value: str | None) -> str | None:
@@ -169,9 +171,11 @@ def cmd_run(args):
     if not phases:
         sys.exit("every phase is switched off — nothing to measure. Pass "
                  "--decode, --prefill, --concurrency or --cache to pick one.")
-    # The prefill sweep synthesises its own prompts by depth, so a prefill-only
-    # run neither needs a corpus nor should record one it never read.
-    needs_corpus = cfg.run_single_stream or cfg.run_concurrency
+    # The prefill and multi-turn cache/concurrency sweeps synthesise their own
+    # prompts, so runs without single-stream or single-shot concurrency neither
+    # need a corpus nor should record one they never read.
+    needs_corpus = (cfg.run_single_stream
+                    or (cfg.run_concurrency and not cfg.concurrency_multiturn))
     corpus = load_corpus(args.corpus, args.categories) if needs_corpus else {}
     if not corpus and needs_corpus:
         if args.corpus:
@@ -205,15 +209,15 @@ def cmd_run(args):
     results["env"]["corpus_hash"] = content_hash(
         {c: [p.id for p in ps] for c, ps in corpus.items()})
 
-    # Probe /v1/models once, before measuring: the context window (explicit
-    # --max-model-len wins; used to skip prefill depths and cache seeds that
-    # wouldn't fit) and the serving artifact's file basename. The served id
-    # is often quant-ambiguous — every quant answers to the same family name
-    # — while results should name what was actually measured.
-    probe_ctx, model_file = get_model_info(args.endpoint, args.model,
-                                           api_key=api_key)
-    max_ctx = cfg.max_model_len or probe_ctx
-    if cfg.run_prefill or cfg.run_cache:
+    # Resolve the model's context window: explicit override, else auto-detect.
+    # Used to skip prefill depths and multi-turn cache seeds that wouldn't fit
+    # (avoids HTTP 400s mid-sweep), so only those sweeps earn the round trip.
+    needs_ctx = (cfg.run_prefill or cfg.run_cache
+                 or (cfg.run_concurrency and cfg.concurrency_multiturn))
+    max_ctx = cfg.max_model_len
+    if needs_ctx:
+        max_ctx = max_ctx or get_model_context(args.endpoint, args.model,
+                                                api_key=api_key)
         if max_ctx:
             print(f"model max context: {max_ctx} tokens"
                   f"{'' if cfg.max_model_len else ' (auto-detected from /v1/models)'}")
@@ -221,8 +225,6 @@ def cmd_run(args):
             print("model max context: unknown — will skip any depth the server rejects "
                   "(pass --max-model-len to skip up front)")
     results["env"]["max_model_len"] = max_ctx
-    if model_file:
-        results["env"]["model_file"] = model_file
 
     # Settle the destination here, before the measuring starts. Every check that
     # can abort a run without measuring anything — phases, corpus — is already
@@ -248,7 +250,7 @@ def cmd_run(args):
     if cfg.run_concurrency:
         results["concurrency"] = asyncio.run(
             concurrency_sweep(args.endpoint, args.model, corpus, cfg,
-                              api_key=api_key))
+                              max_ctx=max_ctx, api_key=api_key))
     # Last: unlike the nonce'd phases, this one deliberately warms the server's
     # prefix cache, and it must not leave that warmth on anyone else's numbers.
     if cfg.run_cache:
@@ -299,9 +301,6 @@ def cmd_ab(args):
                       {"categories": list(corpus.keys()),
                        "endpoint_b": args.endpoint_b,
                        "notes": dict(args.note or [])})
-    _, model_file = get_model_info(args.endpoint_a, args.model, api_key=key_a)
-    if model_file:
-        env["model_file"] = model_file
     # Settle the destination before measuring — see cmd_run.
     out = _resolve_out(args.out, args.model, args.name, "ab.json")
     print(f"output: {out}")
@@ -383,7 +382,8 @@ def main(argv=None):
     phase = r.add_argument_group(
         "phase selection",
         "By default the decode, prefill and concurrency phases run. Name one "
-        "or more to run only those; --cache adds the opt-in prefix-cache sweep.")
+        "or more to run only those, or pass --with-cache to include the "
+        "opt-in prefix-cache sweep alongside the defaults.")
     phase.add_argument("--decode", dest="only", action="append_const", const="decode",
                        help="single-stream (batch = 1) decode only")
     phase.add_argument("--prefill", dest="only", action="append_const", const="prefill",
@@ -394,6 +394,8 @@ def main(argv=None):
     phase.add_argument("--cache", dest="only", action="append_const",
                        const="cache", help="multi-turn prefix-cache sweep only "
                        "(needs no corpus; runs the phases named, cache last)")
+    r.add_argument("--with-cache", action="store_true",
+                   help="also run the multi-turn prefix-cache sweep (runs last)")
     r.add_argument("--no-concurrency", action="store_true", help="skip the concurrency sweep")
     r.add_argument("--no-prefill", action="store_true", help="skip the prompt-processing sweep")
     r.add_argument("--cache-sessions", type=_positive_int, metavar="N",

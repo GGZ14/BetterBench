@@ -104,10 +104,11 @@ async def cache_sweep(endpoint: str, model: str, cfg: Config, log=print,
     rng = random.Random()
     out: dict = {"turns": cfg.cache_turns, "seed_tokens": cfg.cache_seed_tokens,
                  "reply_max_tokens": cfg.cache_reply_max_tokens, "sessions": []}
-    if max_ctx is not None and (cfg.cache_seed_tokens + cfg.cache_reply_max_tokens
-                                + cfg.prefill_ctx_margin > max_ctx):
+    need = (cfg.cache_seed_tokens + cfg.cache_reply_max_tokens
+            + cfg.prefill_ctx_margin)
+    if max_ctx is not None and need > max_ctx:
         out["skipped"] = (f"seed context exceeds max context {max_ctx} "
-                          f"(needs ~{cfg.cache_seed_tokens + cfg.prefill_ctx_margin} tok)")
+                          f"(needs ~{need} tok)")
         log(f"[cache] skipped: {out['skipped']}")
         return out
     for s in range(cfg.cache_sessions):
@@ -125,7 +126,7 @@ async def cache_sweep(endpoint: str, model: str, cfg: Config, log=print,
                 "turn": k, "prompt_tokens": pt, "cached_tokens": ct,
                 "hit_pct": (ct / pt) if pt and ct is not None else None,
                 "ttft_ms": r.ttft_ms, "pp_tps": r.pp_tps,
-                "noncached_tps": ((pt - ct) / (r.ttft_ms / 1000.0)
+                "noncached_tps": (max(0, pt - ct) / (r.ttft_ms / 1000.0)
                                   if pt and ct is not None and r.ttft_ms else None),
                 "completion_tokens": r.completion_tokens, "decode_tps": r.decode_tps,
             })

@@ -21,7 +21,7 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                  no_usage: bool = False, reasoning: str = "off",
                  reasoning_tokens: int = 0, finish_reason: str = "stop",
                  api_key: str | None = None, burst: int = 1,
-                 prefix_cache: bool = False, model_root: str | None = None):
+                 prefix_cache: bool = False):
     """Build the request handler.
 
     Beyond the fixed-timing defaults (one token per chunk, which is what the
@@ -91,8 +91,6 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                 return
             if self.path.rstrip("/").endswith("/v1/models"):
                 entry = {"id": "mock"}
-                if model_root:                       # advertise the artifact path
-                    entry["root"] = model_root       # the client's probe basename-s it
                 if max_ctx:                      # advertise context like vLLM does
                     entry["max_model_len"] = max_ctx
                 body = json.dumps({"data": [entry]}).encode()

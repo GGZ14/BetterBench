@@ -55,6 +55,8 @@ betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 --quick
 # Measure prefix caching the way an agent stresses it: multi-turn sessions
 # that replay their own history — the server's replies included — every turn
 betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 --cache
+# ...append the prefix-cache sweep onto a full run
+betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 --with-cache
 # ...or run the concurrency sweep as simultaneous conversations, one per level
 betterbench run --endpoint http://localhost:8080/v1 --model Qwen4 --concurrency \
                 --concurrency-multiturn
@@ -117,7 +119,7 @@ The orange banner is always on, for a reason: cross-file comparisons are
 **unpaired in time**, so drift between the two runs — thermal, cache-
 warmth, minutes or days apart — is indistinguishable from the change under
 test. For a verdict: run `betterbench ab`. The mismatch chips next to the
-banner — corpus version, sampling, reasoning effort, host, `--note` values — flag which of the deltas
+banner — corpus version, sampling, reasoning effort, concurrency mode, host, `--note` values — flag which of the deltas
 not to trust (a corpus-version mismatch means the prompts differed, so
 every Δ in that page is apples-to-oranges); a phase missing on one side
 shows as "not measured", never as zero.

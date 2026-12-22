@@ -16,10 +16,11 @@ import statistics
 from datetime import datetime
 
 from . import __version__
-from .report import (PHASE_SECTIONS, cache_hits, cache_rows, combined_score,
-                     concurrency_rows, has_reasoning_evidence, phases_present,
-                     prefill_rows, reasoning_rows, report_is_batched,
-                     sample_gate, single_rows, truncation_summary)
+from .report import (DEFAULT_PHASES, PHASE_SECTIONS, cache_hits, cache_rows,
+                     combined_score, concurrency_rows, has_reasoning_evidence,
+                     phases_present, prefill_rows, reasoning_rows,
+                     report_is_batched, sample_gate, single_rows,
+                     truncation_summary)
 
 
 def _num(x):
@@ -85,15 +86,10 @@ def _header(results, cfg, env, data=None) -> str:
     if results.get("single_stream") and cfg.get("runs_per_category") is not None:
         chips.insert(2, _chip(f'{_esc(cfg.get("runs_per_category"))} passes/cat'))
     phases = phases_present(results)
-    if len(phases) < len(PHASE_SECTIONS):
+    if tuple(phases) != DEFAULT_PHASES:
         chips.append(_chip(f'phases: {_esc(", ".join(phases) or "none")}'))
     if cfg.get("concurrency_multiturn"):
         chips.append(_chip("multiturn concurrency"))
-    # The probed artifact file names the quant the served id hides; when it
-    # headlines the page, the id itself rides along as a chip.
-    if env.get("model_file") and env.get("model") \
-            and env["model"] != env["model_file"]:
-        chips.append(_chip(f'served as <code>{_esc(env["model"])}</code>'))
     ctx = env.get("max_model_len")
     if ctx:
         chips.append(_chip(f"{int(ctx):,} tok context"))
@@ -115,7 +111,7 @@ def _header(results, cfg, env, data=None) -> str:
           </svg>
         </button>
       </div>
-      <h1>{_esc(env.get("model_file") or env.get("model", "Benchmark run"))}</h1>
+      <h1>{_esc(env.get("model", "Benchmark run"))}</h1>
     <div class="runbar">{"".join(chips)}</div>
     {_finding(data) if data else ""}
   </header>"""
@@ -321,7 +317,7 @@ def _reasoning_table(rrows) -> list[str]:
 
 
 def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
-            mt=()) -> list | str:
+            mt=(), cache_meta=None) -> list | str:
     passes = passes or {}
     dpass = passes.get("decode") or [[] for _ in rows]
     cpass = passes.get("conc") or [[] for _ in conc]
@@ -411,6 +407,15 @@ def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
                           ["turn", "sessions", "prompt tok med", "cached tok med",
                            "hit", "TTFT p50", "noncached PP t/s"],
                           body))
+    elif cache_meta:
+        why = cache_meta.get("skipped") or next(
+            (s["stopped"] for s in cache_meta.get("sessions") or []
+             if s.get("stopped")), "no turns completed")
+        out.append(_table(
+            f"Multi-turn prefix cache · skipped ({why})",
+            ["turn", "sessions", "prompt tok med", "cached tok med",
+             "hit", "TTFT p50", "noncached PP t/s"],
+            [["1", "0", "—", "—", "<em>skipped</em>", "—", "—"]]))
     if not out:
         return ""
     return f"""  <details open>
@@ -572,14 +577,19 @@ def render_sections(results: dict) -> dict:
         if stopped:
             note += (f" {len(stopped)} conversation(s) ended early "
                      f"({stopped[0]['stopped']}).")
+        cache_title = ("Time to first token and cache hit rate by turn"
+                       if data["mt"]["reported"]
+                       else "Time to first token by turn")
+        cache_legend = [("median TTFT", "var(--s1)", "line"),
+                        ("session range", "var(--s1-band)")]
+        if data["mt"]["reported"]:
+            cache_legend.append(("cache hit %", "var(--s2)", "line"))
         figs.append(_figure(
-            "cb-cache", "Time to first token and cache hit rate by turn",
+            "cb-cache", cache_title,
             "Turn 1 is the cold seed; every later turn replays the full "
-            "history, replies included. Growing prompts whose TTFT stops "
-            "growing — at a ~97% hit rate — are the prefix cache paying off.",
-            legend=[("median TTFT", "var(--s1)", "line"),
-                    ("session range", "var(--s1-band)"),
-                    ("cache hit %", "var(--s2)", "line")],
+            "history, replies included. Growing prompts whose TTFT stays "
+            "flat show the prefix cache paying off.",
+            legend=cache_legend,
             # Side by side with the composition stack below when both exist;
             # alone (unreported cache), keep the full row.
             note=note, wide=not data["mt"]["reported"]))
@@ -601,11 +611,12 @@ def render_sections(results: dict) -> dict:
         figures = '  <section class="charts">\n' + "\n".join(figs) + "\n  </section>"
 
     return {
-        "title": _esc(f'BetterBench — {env.get("model_file") or env.get("model", "run")}'),
+        "title": _esc(f'BetterBench — {env.get("model", "run")}'),
         "header": _header(results, cfg, env, data),
         "tiles": _tiles(comb, conc, data),
         "figures": figures,
-        "tables": _tables(rows, conc, pre, env, batched, rrows, passes, mtrows),
+        "tables": _tables(rows, conc, pre, env, batched, rrows, passes, mtrows,
+                          results.get("cache") or None),
         "footer": _footer(results, env, cfg),
         "data": data,
     }
@@ -1220,9 +1231,10 @@ function lines(b, W, o) {
   /* end labels: value, plus the series name when there are several; a label
      that would collide is dropped (the legend still names every series) */
   const placed = [];
-  S.map((s, k) => ({ s, k, v: s.v[n - 1] })).filter(e => has(e.v))
-    .sort((a, b) => b.v - a.v).forEach(e => {
-      const y = Yfor(e.s)(e.v), need = multi ? 26 : 14;
+  S.map((s, k) => ({ s, k, v: s.v[n - 1], y: has(s.v[n - 1]) ? Yfor(s)(s.v[n - 1]) : 0 }))
+    .filter(e => has(e.v))
+    .sort((a, b) => a.y - b.y).forEach(e => {
+      const y = e.y, need = multi ? 26 : 14;
       if (placed.some(py => Math.abs(py - y) < need)) return;
       placed.push(y);
       svg.appendChild(el("text", { x: endX, y: y + 4, class: "endlab" }, ends[e.k]));

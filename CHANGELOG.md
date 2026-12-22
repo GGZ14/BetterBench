@@ -4,7 +4,8 @@
 
 ### Added
 
-- **Multi-turn prefix-cache sweep.** `betterbench run --cache` measures the
+- **Multi-turn prefix-cache sweep.** `betterbench run --cache` (or
+  `--with-cache` to append onto a full run) measures the
   way an agent stresses a prefix cache: each session opens with a long fresh
   context (`--cache-seed-tokens`, default 4096) and then stacks short
   follow-up turns, replaying the full history — including the server's own
@@ -14,12 +15,6 @@
   Turn lengths stay cheap by default; `--cache-reply-tokens 512` models
   agent-length replies. The phase is opt-in and runs last, so the nonce'd
   phases never inherit its warm prefixes.
-- **Reports headline the probed model file.** The `/v1/models` probe now also
-  records the serving artifact's `root` basename as `env.model_file`
-  (additive; the served id is unchanged). Reports headline it when present —
-  every quant answers to the same family id, while the file encodes the
-  quant and variant actually measured. Basename only: the full host path
-  never reaches results. Servers without a `root` keep the served id.
 - **Multiturn mode for the concurrency sweep.** `--concurrency-multiturn`
   replaces single-shot requests with simultaneous conversations — one session
   per level slot, each advancing its own history — which puts eviction
