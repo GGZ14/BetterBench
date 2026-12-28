@@ -19,7 +19,8 @@ from .report import (build_measurement, render_ab_markdown, render_markdown,
                      sample_gate)
 from .schema_check import validate_results
 from .runner import concurrency_sweep, paired_ab, prefill_sweep, single_stream
-from .multiturn import cache_sweep
+from .multiturn import cache_sweep, multiturn_descriptor
+from .prefill import prefill_descriptor
 from .runs import allocate_run_dir, betterbench_home, RUNS_SUBDIR
 from . import update
 
@@ -140,6 +141,19 @@ def _phase_overrides(args) -> dict:
             "run_cache": True if args.with_cache else None}
 
 
+def _synthetic_hash_input(cfg) -> dict | None:
+    """Versioned descriptors for every synthetic generator selected for this run."""
+    descriptors = {}
+    if cfg.run_prefill:
+        descriptors["prefill"] = prefill_descriptor(cfg)
+    if cfg.run_cache:
+        descriptors["multiturn"] = multiturn_descriptor(cfg)
+    if cfg.run_concurrency and cfg.concurrency_multiturn:
+        descriptors["concurrency_multiturn"] = multiturn_descriptor(
+            cfg, concurrency=True)
+    return descriptors or None
+
+
 def _api_key(flag_value: str | None) -> str | None:
     """Flag first, then the env var — so the key can stay out of shell history."""
     return flag_value or os.environ.get("BETTERBENCH_API_KEY") or None
@@ -222,16 +236,19 @@ def cmd_run(args):
                            {"categories": list(corpus.keys()),
                             "notes": dict(args.note or [])}),
     }
-    results["env"]["corpus_hash"] = corpus_content_hash(corpus)
+    results["env"]["corpus_hash"] = corpus_content_hash(
+        corpus, synthetic=_synthetic_hash_input(cfg))
     # Which sources the prompts actually came from: the loaded corpus
     # categories, plus the synthetic generators a phase would have used. The
-    # hash covers the corpus content; synthetic bodies are generated at run
-    # time (nonce/depth dependent) and are named here instead.
+    # hash covers corpus content and versioned source descriptors; random
+    # nonces and server-generated replies are deliberately not hashed.
     sources = [f"corpus:{c}" for c in corpus]
     if cfg.run_prefill:
         sources.append("synthetic:prefill")
-    if cfg.run_cache or (cfg.run_concurrency and cfg.concurrency_multiturn):
+    if cfg.run_cache:
         sources.append("synthetic:multiturn")
+    if cfg.run_concurrency and cfg.concurrency_multiturn:
+        sources.append("synthetic:concurrency_multiturn")
     results["env"]["corpus_sources"] = sources
 
     # Resolve the model's context window: explicit override, else auto-detect.

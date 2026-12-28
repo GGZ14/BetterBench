@@ -20,14 +20,18 @@ and rendered with 26.12.1.1.
 
 Fresh `results.json` / `ab.json` envelopes record a `measurement` block
 (timing source, per-phase token-source counts, comparability caveat), a
-64-hex `corpus_hash` over the loaded corpus *content* (prompts as sent before
-per-request nonces; synthetic prefill/multiturn bodies are named in
-`corpus_sources`, not hashed), and the client code revision (`-dirty` when
-the tree had uncommitted changes). Schema ≤2 envelopes remain readable;
-their short hashes and missing measurement blocks render as legacy/unknown
-rather than as proven values. Token counts fall back to streamed-chunk
-counts (labelled `local_fallback`) only when the server sends no usable
-`usage` block.
+64-hex `corpus_hash`, and the client code revision (`-dirty` when the tree had
+uncommitted changes). The hash covers loaded corpus content and, for active
+synthetic phases, versioned prefill/multiturn source descriptors (cache and
+multiturn concurrency are separate); random nonces and server-generated replies
+are excluded. Completion-token counts fall back to streamed chunks
+(`local_fallback`) when usage is unusable; an optional origin-root `/tokenize`
+probe can supply missing `prompt_tokens` using the original chat messages and
+is labelled `server_tokenize` (`mixed` when completion tokens also fell back).
+Schema ≤2 envelopes remain readable; their short hashes and
+missing measurement blocks render as legacy/unknown rather than as proven
+values. Schema-3 hashes from old synthetic-phase runs were corpus-only and are
+not directly comparable with new descriptor-aware hashes.
 
 
 ## Install

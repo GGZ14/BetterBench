@@ -553,13 +553,16 @@ def build_measurement(results: dict) -> dict:
                     counts[ts] = counts.get(ts, 0) + 1
         elif int(results.get("pairs") or 0):
             counts["unknown"] = counts.get("unknown", 0) + 2 * int(results["pairs"])
+    known_sources = {"server_usage", "server_tokenize", "local_fallback", "mixed"}
     if not counts:
         tokenization = "unknown"
     elif set(counts) == {"server_usage"}:
         tokenization = "server_usage"
+    elif set(counts) == {"server_tokenize"}:
+        tokenization = "server_tokenize"
     elif set(counts) == {"local_fallback"}:
         tokenization = "local_fallback"
-    elif set(counts) <= {"server_usage", "local_fallback"}:
+    elif set(counts) <= known_sources:
         tokenization = "mixed"
     elif "unknown" in counts:
         # Any unrecorded token source makes the headline unknown; "mixed"
@@ -573,8 +576,8 @@ def build_measurement(results: dict) -> dict:
         "token_source_runs": counts,
         "comparability_caveat": (
             "Timings are client-side wall clock around the HTTP stream (network "
-            "and client parsing included); token counts come from the server's "
-            "usage block unless a run fell back to chunk counting. Rates are "
+            "and client parsing included); token counts come from server usage, "
+            "an optional server /tokenize probe, or chunk counting. Rates are "
             "not comparable across runs with different token_source mixes, "
             "chunking modes, or prefix-cache states."),
     }

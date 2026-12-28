@@ -49,6 +49,15 @@ _PARA = (
 _WORDS = _PARA.split()
 _MEAN_WORD_CHARS = sum(len(w) for w in _WORDS) / len(_WORDS) + 1   # + the space
 
+# Bump these version constants whenever the generated text or its template
+# changes. They are part of the fixture hash, not runtime configuration.
+PREFILL_SOURCE_VERSION = 1
+_NONCE_PREFIX = "[bb:"
+_NONCE_SUFFIX = "] "
+_PREFILL_PREFIX = ("Read the following context, then reply with the single "
+                   "word: ack.\n\n")
+_PREFILL_SUFFIX = "\n\nReply with one word: ack."
+
 
 def _filler(approx_chars: int, seed: str | None) -> str:
     """`approx_chars` of filler: a fresh word order per seed, or the repeated
@@ -65,10 +74,45 @@ def _filler(approx_chars: int, seed: str | None) -> str:
     return text[:approx_chars]
 
 
+def format_nonce_tag(nonce: str | None) -> str:
+    return f"{_NONCE_PREFIX}{nonce}{_NONCE_SUFFIX}" if nonce else ""
+
+
+def nonce_descriptor() -> dict:
+    """Stable nonce-tag schema shared by synthetic prompt generators."""
+    return {"prefix": _NONCE_PREFIX, "suffix": _NONCE_SUFFIX}
+
+
+def filler_descriptor() -> dict:
+    """Canonical description of the shared synthetic filler algorithm."""
+    return {
+        "version": PREFILL_SOURCE_VERSION,
+        "paragraph": _PARA,
+        "chars_per_token": 4,
+        "min_chars": 64,
+        "algorithm": "random.Random(seed).choices",
+    }
+
+
+def prefill_descriptor(cfg) -> dict:
+    """Describe every input that determines prefill prompt generation."""
+    return {
+        "source": "prefill",
+        "version": PREFILL_SOURCE_VERSION,
+        "filler": filler_descriptor(),
+        "nonce": nonce_descriptor(),
+        "prompt": {"prefix": _PREFILL_PREFIX, "suffix": _PREFILL_SUFFIX},
+        "config": {
+            "depths": list(cfg.prefill_depths),
+            "runs": cfg.prefill_runs,
+            "warmup": cfg.prefill_warmup,
+            "cacheable": bool(cfg.prefill_cacheable),
+        },
+    }
+
+
 def make_prefill_messages(target_tokens: int, nonce: str | None) -> list[dict]:
     approx_chars = max(64, int(target_tokens * 4))
     body = _filler(approx_chars, nonce)
-    tag = f"[bb:{nonce}] " if nonce else ""
-    content = (f"{tag}Read the following context, then reply with the single "
-               f"word: ack.\n\n{body}\n\nReply with one word: ack.")
+    content = f"{format_nonce_tag(nonce)}{_PREFILL_PREFIX}{body}{_PREFILL_SUFFIX}"
     return [{"role": "user", "content": content}]

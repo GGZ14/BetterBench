@@ -13,8 +13,12 @@ from pathlib import Path
 import pytest
 
 from betterbench import cli
-from betterbench.client import RunResult, _Timeline, _finalize, probe_endpoint
+from betterbench.client import (RunResult, _Timeline, _finalize, probe_endpoint,
+                                stream_chat_sync)
+from betterbench.config import Config
 from betterbench.env import corpus_content_hash, fingerprint
+from betterbench.multiturn import multiturn_descriptor
+from betterbench.prefill import prefill_descriptor
 from betterbench.report import (build_measurement, concurrency_rows,
                                 provenance_warnings, render_markdown,
                                 single_rows)
@@ -52,6 +56,120 @@ def test_token_source_local_fallback_without_usage():
     assert res.token_source == "local_fallback"
     assert res.completion_tokens is None      # the guess is named, not stored
     assert res.decode_tps is not None
+
+
+@pytest.mark.parametrize("field", ["tokens", "token_ids"])
+def test_tokenize_fallback_uses_prompt_count_and_cache(server, monkeypatch, field):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    url = server(no_prompt_tokens=True, tokenize_tokens=3, tokenize_field=field)
+    calls = []
+    original = client.probe_tokenize
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(client, "probe_tokenize", counted)
+    messages = [{"role": "user", "content": "hello"}]
+    first = stream_chat_sync(url, "mock", messages, max_tokens=4, temperature=0.0)
+    second = stream_chat_sync(url, "mock", messages, max_tokens=4, temperature=0.0)
+    assert first.ok and second.ok
+    assert first.prompt_tokens == 3
+    assert first.prompt_token_source == "server_tokenize"
+    assert first.token_source == "server_tokenize"
+    assert first.completion_tokens == 4
+    assert second.prompt_tokens == 3
+    assert len(calls) == 1       # capability and prompt count are cached
+
+
+def test_missing_tokenize_route_is_optional_and_cached(server, monkeypatch):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    url = server(no_usage=True)       # no usage and no /tokenize route
+    calls = []
+    original = client.probe_tokenize
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(client, "probe_tokenize", counted)
+    messages = [{"role": "user", "content": "hello"}]
+    first = stream_chat_sync(url, "mock", messages, max_tokens=4, temperature=0.0)
+    second = stream_chat_sync(url, "mock", messages, max_tokens=4, temperature=0.0)
+    assert first.ok and second.ok
+    assert first.prompt_tokens is None
+    assert first.token_source == "local_fallback"
+    assert len(calls) == 1       # unsupported capability is cached too
+
+
+def test_tokenize_probe_uses_origin_chat_messages_and_count(monkeypatch):
+    import betterbench.client as client
+    calls = []
+
+    class Response:
+        status = 200
+
+        def read(self):
+            return b'{"count": 7}'
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            calls.append(("connect", host, port, timeout))
+
+        def request(self, method, path, payload, headers):
+            calls.append(("request", method, path, payload, headers))
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client.http.client, "HTTPConnection", Connection)
+    messages = [{"role": "user", "content": "hello"}]
+    count = client.probe_tokenize(
+        "http://example.test:8123/v1", "mock", "raw text", messages=messages,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        api_key="test-key")
+    assert count == 7
+    request = next(call for call in calls if call[0] == "request")
+    assert request[1:3] == ("POST", "/tokenize")
+    body = json.loads(request[3])
+    assert body["messages"] == messages
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "prompt" not in body
+
+
+def test_tokenize_with_chunk_completion_marks_mixed(server):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    url = server(no_usage=True, tokenize_tokens=3)
+    res = stream_chat_sync(url, "mock", [{"role": "user", "content": "hello"}],
+                           max_tokens=4, temperature=0.0)
+    assert res.ok
+    assert res.prompt_tokens == 3
+    assert res.prompt_token_source == "server_tokenize"
+    assert res.completion_tokens is None
+    assert res.token_source == "mixed"
+
+
+def test_failed_stream_does_not_probe_tokenize(server, monkeypatch):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    url = server(no_prompt_tokens=True, tokenize_tokens=3, finish_reason="abort")
+    calls = []
+    monkeypatch.setattr(client, "probe_tokenize",
+                        lambda *args, **kwargs: calls.append(args) or 3)
+    res = stream_chat_sync(url, "mock", [{"role": "user", "content": "hello"}],
+                           max_tokens=4, temperature=0.0)
+    assert not res.ok
+    assert calls == []
 
 
 def test_aborted_stream_stays_fail_closed():
@@ -109,6 +227,14 @@ def test_build_measurement_counts_and_caveat():
     only_fb = build_measurement({"single_stream": {"code": [
         _rec(10, 100.0, token_source="local_fallback")]}})
     assert only_fb["tokenization"] == "local_fallback"
+
+
+def test_build_measurement_accepts_server_tokenize():
+    results = {"single_stream": {"code": [
+        _rec(10, 100.0, token_source="server_tokenize")]}}
+    measurement = build_measurement(results)
+    assert measurement["tokenization"] == "server_tokenize"
+    assert measurement["token_source_runs"] == {"server_tokenize": 1}
 
 
 def test_build_measurement_counts_sweep_only_runs():
@@ -204,6 +330,48 @@ def test_corpus_content_hash_is_full_and_content_sensitive():
                 messages=[{"role": "user", "content": "hello!"}])
     assert corpus_content_hash({"code": [p2]}) != h1
     assert corpus_content_hash({"code": [p]}) == h1     # deterministic
+
+
+def _hash_corpus():
+    return {"code": [Prompt(id="a", category="code", input_len_bucket="short",
+                            output_len_bucket="short", max_tokens=64,
+                            messages=[{"role": "user", "content": "hello"}])]}
+
+
+def test_prefill_synthetic_descriptor_changes_fixture_hash():
+    corpus = _hash_corpus()
+    first = {"prefill": prefill_descriptor(Config(prefill_depths=[200]))}
+    second = {"prefill": prefill_descriptor(Config(prefill_depths=[201]))}
+    assert corpus_content_hash(corpus, first) == corpus_content_hash(corpus, first)
+    assert corpus_content_hash(corpus, first) != corpus_content_hash(corpus, second)
+    # No active synthetic descriptor retains the legacy corpus-only input.
+    assert corpus_content_hash(corpus) == corpus_content_hash(corpus, None)
+
+
+def test_multiturn_synthetic_descriptor_changes_fixture_hash():
+    corpus = _hash_corpus()
+    first = {"multiturn": multiturn_descriptor(
+        Config(cache_seed_tokens=128, cache_turns=2, cache_sessions=1))}
+    second = {"multiturn": multiturn_descriptor(
+        Config(cache_seed_tokens=129, cache_turns=2, cache_sessions=1))}
+    assert corpus_content_hash(corpus, first) == corpus_content_hash(corpus, first)
+    assert corpus_content_hash(corpus, first) != corpus_content_hash(corpus, second)
+
+
+def test_synthetic_hash_separates_cache_and_concurrency_workloads():
+    from dataclasses import replace
+    cfg = Config(run_single_stream=False, run_prefill=False, run_cache=True,
+                 run_concurrency=True, concurrency_multiturn=True,
+                 concurrency_levels=[1, 2], cache_sessions=2)
+    first = cli._synthetic_hash_input(cfg)
+    assert set(first) == {"multiturn", "concurrency_multiturn"}
+    corpus = _hash_corpus()
+    baseline = corpus_content_hash(corpus, first)
+    changed_levels = cli._synthetic_hash_input(
+        replace(cfg, concurrency_levels=[1, 3]))
+    changed_sessions = cli._synthetic_hash_input(replace(cfg, cache_sessions=3))
+    assert corpus_content_hash(corpus, changed_levels) != baseline
+    assert corpus_content_hash(corpus, changed_sessions) != baseline
 
 
 # --------------------------------------------------------------------------- #
@@ -391,7 +559,7 @@ def test_schema_path_points_at_loadable_schema():
     from betterbench.schema_check import schema_path
     doc = _json.loads(schema_path().read_text())
     enum = doc["properties"]["measurement"]["properties"]["tokenization"]["enum"]
-    assert "server_tokenize" not in enum
+    assert "server_tokenize" in enum
     assert set(doc["properties"]["measurement"]["required"]) <= {
         "timing", "tokenization", "comparability_caveat"}
 
@@ -580,7 +748,8 @@ def test_schema_json_conditional_gen3_and_enum_equality():
     from betterbench.schema_check import schema_path
     doc = _json.loads(schema_path().read_text())
     enum = doc["properties"]["measurement"]["properties"]["tokenization"]["enum"]
-    assert set(enum) == {"server_usage", "local_fallback", "mixed", "unknown"}
+    assert set(enum) == {"server_usage", "server_tokenize", "local_fallback",
+                         "mixed", "unknown"}
     assert "pattern" not in doc["properties"]["env"]["properties"]["corpus_hash"] \
         or "anyOf" in doc["properties"]["env"]["properties"]["corpus_hash"]
     assert "allOf" in doc

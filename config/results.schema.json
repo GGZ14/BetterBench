@@ -107,6 +107,7 @@
         "tokenization": {
           "enum": [
             "server_usage",
+            "server_tokenize",
             "local_fallback",
             "mixed",
             "unknown"

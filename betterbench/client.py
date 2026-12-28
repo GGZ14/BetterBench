@@ -30,8 +30,10 @@ So messages that arrive within DELIVERY_GAP_MS of each other count as one
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import http.client
 import json
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -66,6 +68,12 @@ EXACT_REASONING_SOURCE = "usage.completion_tokens_details.reasoning_tokens"
 # what it actually measures is the client parsing a burst of messages that came
 # off the socket together.
 DELIVERY_GAP_MS = 1.0
+
+# Optional /tokenize capability and per-prompt counts, cached per endpoint/model
+# and authentication session. The lock also prevents concurrent fallback calls
+# from probing an unsupported endpoint once per worker thread.
+_TOKENIZE_CACHE: dict[tuple[str, str, str | None], dict] = {}
+_TOKENIZE_CACHE_LOCK = threading.Lock()
 
 
 def delivery_gaps(gaps_ms: list[float]) -> list[float]:
@@ -211,9 +219,12 @@ class RunResult:
     decode_wall_ms: float | None = None     # first-to-last chunk wall, measured
     # Where the completion token count came from: "server_usage" (the stream's
     # usage.completion_tokens) or "local_fallback" (chunk count standing in
-    # because the server sent no usage). Recorded per run so an aggregate can
-    # say which runs rest on a guess.
+    # because the server sent no usage). A successful optional prompt-token
+    # probe labels a usage-backed run ``server_tokenize``; if completion tokens
+    # also fell back, ``mixed`` keeps both provenance dimensions visible.
+    # ``prompt_token_source`` separately records the prompt-token source.
     token_source: str | None = None
+    prompt_token_source: str | None = None
     temperature: float | None = None        # effective per-run sampling temperature
     total_tps: float | None = None
     pp_tps: float | None = None                          # prompt-processing (prefill) t/s
@@ -336,6 +347,11 @@ def _finalize(res: RunResult, tl: _Timeline, t0: float, t_end: float,
     if usage:
         res.prompt_tokens = usage.get("prompt_tokens")
         res.completion_tokens = usage.get("completion_tokens")
+        prompt_count = res.prompt_tokens
+        res.prompt_token_source = (
+            "server_usage"
+            if isinstance(prompt_count, int) and not isinstance(prompt_count, bool)
+            and prompt_count >= 0 else None)
         det = usage.get("prompt_tokens_details") or {}
         res.cached_tokens = det.get("cached_tokens")
     if res.n_chunks == 0:
@@ -546,7 +562,26 @@ def stream_chat_sync(base_url: str, model: str, messages: list[dict], *,
             conn.close()
         except Exception:
             pass
-    res = _finalize(res, tl, t0, time.perf_counter(), usage)
+    # Do not include an optional tokenization probe in the measured wall time.
+    # Finalize first: failed, aborted and empty streams must not trigger a probe.
+    t_end = time.perf_counter()
+    res = _finalize(res, tl, t0, t_end, usage)
+    if res.ok:
+        prompt_count = res.prompt_tokens
+        if not (isinstance(prompt_count, int) and not isinstance(prompt_count, bool)
+                and prompt_count >= 0):
+            token_count = _tokenize_prompt_count(
+                base_url, model, messages, api_key, extra_body=extra_body,
+                timeout=max(0.1, min(float(timeout), 5.0)))
+            if token_count is not None:
+                res.prompt_tokens = token_count
+                res.prompt_token_source = "server_tokenize"
+                if res.prompt_tokens and res.ttft_ms and res.ttft_ms > 0:
+                    res.pp_tps = res.prompt_tokens / (res.ttft_ms / 1000.0)
+                # Preserve the distinction when completion tokens also had to
+                # come from chunks; a probe alone must not hide that fallback.
+                res.token_source = ("mixed" if res.token_source == "local_fallback"
+                                    else "server_tokenize")
     if capture_text:
         res.text = "".join(text_parts)
     return res
@@ -641,6 +676,114 @@ def _get_status(url: str, timeout: float,
         return status
     except Exception:
         return None
+
+
+def _tokenize_prompt(messages: list[dict]) -> str:
+    """Best-effort raw prompt text for the direct text-tokenize API.
+
+    The normal fallback sends ``messages`` instead, so the server applies its
+    chat template. This text is retained for direct callers and as a stable
+    fallback representation; roles and template overhead are not invented here.
+    """
+    return "\n".join(str(m.get("content", "")) for m in messages)
+
+
+def _tokenize_request(model: str, messages: list[dict] | None, prompt: str,
+                      extra_body: dict | None) -> dict:
+    """Build the tokenize request, preserving chat-template-affecting options."""
+    if messages is not None:
+        payload = {"model": model, "messages": messages}
+    else:
+        payload = {"model": model, "prompt": prompt}
+    if extra_body:
+        for key in ("chat_template_kwargs", "reasoning_effort"):
+            if key in extra_body:
+                payload[key] = extra_body[key]
+    return payload
+
+
+def probe_tokenize(base_url: str, model: str, prompt: str, *,
+                   timeout: float = 5.0, api_key: str | None = None,
+                   messages: list[dict] | None = None,
+                   extra_body: dict | None = None) -> int | None:
+    """Optional origin-root ``POST /tokenize`` probe; never raises.
+
+    With ``messages``, the server applies its chat template just as it does for
+    chat completion. Direct callers can instead supply raw ``prompt`` text.
+    Both token lists and the numeric ``count`` response are accepted. A missing
+    route, authentication failure, invalid JSON, or an unexpected response shape
+    is deliberately indistinguishable from an unavailable optional feature.
+    """
+    u = urllib.parse.urlparse(base_url)
+    if u.scheme not in ("http", "https") or not u.netloc:
+        return None
+    # vLLM exposes /tokenize at the origin root, not below /v1.
+    url = urllib.parse.urlunparse((u.scheme, u.netloc, "/tokenize", "", "", ""))
+    u = urllib.parse.urlparse(url)
+    ConnCls = (http.client.HTTPSConnection if u.scheme == "https"
+               else http.client.HTTPConnection)
+    conn = None
+    try:
+        conn = ConnCls(u.hostname, u.port or (443 if u.scheme == "https" else 80),
+                       timeout=timeout)
+        payload = json.dumps(_tokenize_request(model, messages, prompt, extra_body),
+                             ensure_ascii=False)
+        headers = {**_json_headers(api_key), "Content-Type": "application/json"}
+        conn.request("POST", u.path, payload, headers)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        obj = json.loads(resp.read().decode("utf-8", "replace"))
+        if not isinstance(obj, dict):
+            return None
+        for key in ("tokens", "token_ids"):
+            value = obj.get(key)
+            if isinstance(value, list):
+                return len(value)
+            if (isinstance(value, int) and not isinstance(value, bool)
+                    and value >= 0):
+                return value
+        count = obj.get("count")
+        if (isinstance(count, int) and not isinstance(count, bool)
+                and count >= 0):
+            return count
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return None
+
+
+def _tokenize_prompt_count(base_url: str, model: str, messages: list[dict],
+                           api_key: str | None, timeout: float = 5.0,
+                           extra_body: dict | None = None) -> int | None:
+    """Cached optional tokenization fallback for one endpoint/model session."""
+    prompt = _tokenize_prompt(messages)
+    request = _tokenize_request(model, messages, prompt, extra_body)
+    request_key = hashlib.sha256(json.dumps(
+        request, sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    key = (base_url.rstrip("/"), model, api_key)
+    with _TOKENIZE_CACHE_LOCK:
+        state = _TOKENIZE_CACHE.get(key)
+        if state is not None and not state["supported"]:
+            return None
+        if state is not None and request_key in state["counts"]:
+            return state["counts"][request_key]
+        count = probe_tokenize(base_url, model, prompt, timeout=timeout,
+                               api_key=api_key, messages=messages,
+                               extra_body=extra_body)
+        if state is None:
+            state = {"supported": count is not None, "counts": {}}
+            _TOKENIZE_CACHE[key] = state
+        if count is not None:
+            state["supported"] = True
+            state["counts"][request_key] = count
+        return count
 
 
 def probe_endpoint(base_url: str, timeout: float = 5.0,

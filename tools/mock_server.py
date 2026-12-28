@@ -22,7 +22,10 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                  reasoning_tokens: int = 0, finish_reason: str = "stop",
                  api_key: str | None = None, burst: int = 1,
                  prefix_cache: bool = False,
-                 models_404: bool = False, health_200: bool = False):
+                 models_404: bool = False, health_200: bool = False,
+                 no_prompt_tokens: bool = False,
+                 tokenize_tokens: int | None = None,
+                 tokenize_field: str = "tokens"):
     """Build the request handler.
 
     Beyond the fixed-timing defaults (one token per chunk, which is what the
@@ -118,6 +121,18 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                 return
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
+            if self.path.rstrip("/").endswith("/tokenize"):
+                if tokenize_tokens is None:
+                    self.send_error(404)
+                    return
+                payload = json.dumps(
+                    {tokenize_field: list(range(tokenize_tokens))}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             n = min(int(body.get("max_tokens", tokens)), tokens)
             # realistic prompt token count (~4 chars/token) so the prefill sweep
             # produces meaningful numbers under test
@@ -204,9 +219,12 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
             last = {"choices": [{"delta": {}, "finish_reason": finish_reason}]}
             if not no_usage:
                 comp = n + usage_extra_tokens
-                last["usage"] = {"prompt_tokens": prompt_tokens,
-                                 "completion_tokens": comp,
-                                 "total_tokens": prompt_tokens + comp}
+                last["usage"] = {"completion_tokens": comp}
+                if not no_prompt_tokens:
+                    last["usage"].update({
+                        "prompt_tokens": prompt_tokens,
+                        "total_tokens": prompt_tokens + comp,
+                    })
                 if prefix_cache:
                     last["usage"]["prompt_tokens_details"] = \
                         {"cached_tokens": cached_tokens}

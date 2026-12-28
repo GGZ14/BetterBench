@@ -88,15 +88,24 @@ def git_revision() -> str | None:
         return None
 
 
-def corpus_content_hash(corpus: dict) -> str:
-    """Full 64-hex SHA-256 over the corpus content actually sent: every prompt
-    object (messages, caps, buckets) of every loaded category, canonically
-    serialized. Not the 16-char id-list digest: two corpora can share every id
-    and differ in text, and the timing claim covers the text, not the labels.
-    Synthetic sources (prefill/multiturn bodies) are generated at run time from
-    this package; they are listed by name in `corpus_sources` rather than
-    hashed, since their content depends on nonces and depth parameters."""
-    canon = json.dumps({c: [p.__dict__ if hasattr(p, "__dict__") else p
-                            for p in ps] for c, ps in sorted(corpus.items())},
-                       sort_keys=True, default=str, ensure_ascii=False)
+def corpus_content_hash(corpus: dict, synthetic: dict | None = None) -> str:
+    """Full 64-hex SHA-256 over the corpus and optional synthetic descriptors.
+
+    Every loaded prompt object (messages, caps, buckets) is canonically
+    serialized. ``synthetic`` is a stable, versioned descriptor of the prompt
+    generators actually selected by the run; it deliberately excludes random
+    nonces and server-generated replies. Omitting it preserves the legacy
+    corpus-only digest byte-for-byte.
+
+    Schema-3 compatibility: old envelopes remain valid and renderable. Hashes
+    from old synthetic-phase runs were corpus-only, however, and are not directly
+    comparable with new hashes that include synthetic descriptors.
+    """
+    corpus_payload = {c: [p.__dict__ if hasattr(p, "__dict__") else p
+                          for p in ps] for c, ps in sorted(corpus.items())}
+    payload = corpus_payload if synthetic is None else {
+        "corpus": corpus_payload,
+        "synthetic": synthetic,
+    }
+    canon = json.dumps(payload, sort_keys=True, default=str, ensure_ascii=False)
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()
