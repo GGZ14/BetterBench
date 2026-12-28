@@ -106,6 +106,120 @@ def test_missing_tokenize_route_is_optional_and_cached(server, monkeypatch):
     assert len(calls) == 1       # unsupported capability is cached too
 
 
+def test_tokenize_connection_error_is_retried(monkeypatch):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    calls = []
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            pass
+
+        def request(self, method, path, payload, headers):
+            raise OSError("connection refused")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client.http.client, "HTTPConnection", Connection)
+    original = client.probe_tokenize
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(client, "probe_tokenize", counted)
+    messages = [{"role": "user", "content": "hello"}]
+    for _ in range(2):
+        assert client._tokenize_prompt_count(
+            "http://example.test:8123/v1", "mock", messages, None) is None
+    assert len(calls) == 2       # a transient connection error is not cached
+
+
+def test_tokenize_404_is_negatively_cached(monkeypatch):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    calls = []
+
+    class Response:
+        status = 404
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            pass
+
+        def request(self, method, path, payload, headers):
+            pass
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client.http.client, "HTTPConnection", Connection)
+    original = client.probe_tokenize
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(client, "probe_tokenize", counted)
+    messages = [{"role": "user", "content": "hello"}]
+    for _ in range(2):
+        assert client._tokenize_prompt_count(
+            "http://example.test:8123/v1", "mock", messages, None) is None
+    assert len(calls) == 1       # only a definitive 404 is cached negatively
+
+
+def test_tokenize_positive_count_survives_later_permanent_probe(monkeypatch):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    responses = iter((200, 404))
+    calls = []
+
+    class Response:
+        def __init__(self, status):
+            self.status = status
+
+        def read(self):
+            return b'{"count": 7}'
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            pass
+
+        def request(self, method, path, payload, headers):
+            pass
+
+        def getresponse(self):
+            return Response(next(responses))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client.http.client, "HTTPConnection", Connection)
+    original = client.probe_tokenize
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(client, "probe_tokenize", counted)
+    first_messages = [{"role": "user", "content": "hello"}]
+    second_messages = [{"role": "user", "content": "world"}]
+    assert client._tokenize_prompt_count(
+        "http://example.test:8123/v1", "mock", first_messages, None) == 7
+    assert client._tokenize_prompt_count(
+        "http://example.test:8123/v1", "mock", second_messages, None) is None
+    assert client._tokenize_prompt_count(
+        "http://example.test:8123/v1", "mock", first_messages, None) == 7
+    assert len(calls) == 2
+
+
 def test_tokenize_probe_uses_origin_chat_messages_and_count(monkeypatch):
     import betterbench.client as client
     calls = []

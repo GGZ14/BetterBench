@@ -74,6 +74,8 @@ DELIVERY_GAP_MS = 1.0
 # from probing an unsupported endpoint once per worker thread.
 _TOKENIZE_CACHE: dict[tuple[str, str, str | None], dict] = {}
 _TOKENIZE_CACHE_LOCK = threading.Lock()
+_PERMANENT_TOKENIZE_STATUSES = {404, 405, 501}
+_TOKENIZE_PROBE_STATUS = threading.local()
 
 
 def delivery_gaps(gaps_ms: list[float]) -> list[float]:
@@ -714,6 +716,7 @@ def probe_tokenize(base_url: str, model: str, prompt: str, *,
     route, authentication failure, invalid JSON, or an unexpected response shape
     is deliberately indistinguishable from an unavailable optional feature.
     """
+    _TOKENIZE_PROBE_STATUS.permanent = False
     u = urllib.parse.urlparse(base_url)
     if u.scheme not in ("http", "https") or not u.netloc:
         return None
@@ -732,6 +735,7 @@ def probe_tokenize(base_url: str, model: str, prompt: str, *,
         conn.request("POST", u.path, payload, headers)
         resp = conn.getresponse()
         if resp.status != 200:
+            _TOKENIZE_PROBE_STATUS.permanent = resp.status in _PERMANENT_TOKENIZE_STATUSES
             return None
         obj = json.loads(resp.read().decode("utf-8", "replace"))
         if not isinstance(obj, dict):
@@ -770,19 +774,29 @@ def _tokenize_prompt_count(base_url: str, model: str, messages: list[dict],
     key = (base_url.rstrip("/"), model, api_key)
     with _TOKENIZE_CACHE_LOCK:
         state = _TOKENIZE_CACHE.get(key)
-        if state is not None and not state["supported"]:
-            return None
         if state is not None and request_key in state["counts"]:
             return state["counts"][request_key]
+        if state is not None and not state["supported"]:
+            return None
+        # Do not inherit a permanent status from an earlier probe when a
+        # caller replaces probe_tokenize (for example in a test double).
+        _TOKENIZE_PROBE_STATUS.permanent = False
         count = probe_tokenize(base_url, model, prompt, timeout=timeout,
                                api_key=api_key, messages=messages,
                                extra_body=extra_body)
+        permanent = bool(getattr(_TOKENIZE_PROBE_STATUS, "permanent", False))
         if state is None:
-            state = {"supported": count is not None, "counts": {}}
+            # A transient failure is not a capability decision: leave no
+            # negative entry so the next request retries the probe.
+            if count is None and not permanent:
+                return None
+            state = {"supported": not permanent, "counts": {}}
             _TOKENIZE_CACHE[key] = state
         if count is not None:
             state["supported"] = True
             state["counts"][request_key] = count
+        elif permanent:
+            state["supported"] = False
         return count
 
 

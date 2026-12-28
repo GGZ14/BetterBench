@@ -45,6 +45,14 @@
   per level slot, each advancing its own history — which puts eviction
   pressure on the cache between sessions, not just reuse inside one.
 
+### Fixed
+
+- **Transient tokenize-probe failures no longer disable server tokenization
+  for the whole run.** Only HTTP 404/405/501 mark the endpoint permanently
+  unsupported; connection errors, timeouts, other statuses and malformed
+  200 responses leave no cache entry and are retried on a later request.
+  Positive per-request counts already cached keep priority.
+
 ## 26.12.2.2
 
 ### Fixed
