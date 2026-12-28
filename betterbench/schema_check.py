@@ -58,8 +58,7 @@ def validate_results(results) -> list[str]:
         issues.append("env must be an object")
     m = results.get("measurement")
     if m is None:
-        if isinstance(results.get("schema"), int) and results["schema"] >= 2 \
-                and "single_stream" in results:
+        if isinstance(results.get("schema"), int) and results["schema"] >= 2:
             issues.append("measurement block missing on a schema>=2 run — "
                           "timing provenance not recorded")
     elif not isinstance(m, dict):

@@ -16,10 +16,11 @@ import statistics
 from datetime import datetime
 
 from . import __version__
-from .report import (DEFAULT_PHASES, PHASE_SECTIONS, cache_hits, cache_rows,
+from .report import (temperature_overrides,DEFAULT_PHASES, PHASE_SECTIONS, cache_hits, cache_rows,
                      combined_score, concurrency_rows, has_reasoning_evidence,
-                     phases_present, prefill_rows, provenance_warnings,
-                     reasoning_rows, report_is_batched, sample_gate,
+                     phases_present, prefill_cache_state, prefill_rows,
+                     provenance_warnings, reasoning_rows, report_is_batched,
+                     sample_gate,
                      single_rows, truncation_summary)
 
 
@@ -69,23 +70,28 @@ def _pretty_ts(raw: str) -> str:
 # --------------------------------------------------------------------------- #
 def _header(results, cfg, env, data=None) -> str:
     sampling = "greedy" if cfg.get("greedy") else f"temp {cfg.get('temperature')}"
-    cache = ("corpus prefix cache: cold (nonce)" if cfg.get("unique_nonce")
-             else "corpus prefix cache: warm")
+    if "unique_nonce" not in cfg:
+        cache = "corpus prefix cache: unproven (legacy envelope, no field)"
+    elif cfg.get("unique_nonce"):
+        cache = "corpus prefix cache: cold (nonce)"
+    else:
+        cache = "corpus prefix cache: warm"
     chips = [
         _chip(f'<code>{_esc(env.get("endpoint", "?"))}</code>'),
         _chip(f'corpus v{_esc(results.get("corpus_version", "?"))}'),
         _chip(_esc(cache)),
     ]
     if results.get("prefill"):
-        if cfg.get("prefill_cacheable"):
-            pre = "prefill: warm (deliberately cacheable)"
-        elif "prefill_cacheable" not in cfg:
-            pre = "prefill: legacy pre-P3 (warmth not provable)"
-        else:
-            pre = "prefill: cold (fresh nonce per pass)"
+        state = prefill_cache_state(cfg)
+        pre = {"warm": "prefill: warm (deliberately cacheable)",
+               "cold": "prefill: cold (fresh nonce per pass)",
+               "legacy": "prefill: legacy pre-P3 (warmth not provable)"}[state]
         chips.append(_chip(_esc(pre)))
     if cfg.get("greedy") or cfg.get("temperature") is not None:
         chips.insert(2, _chip(_esc(sampling)))
+    if temperature_overrides(results, cfg):
+        chips.append(_chip("per-prompt temperature overrides: " +
+                           ", ".join(str(t) for t in temperature_overrides(results, cfg))))
     if cfg.get("reasoning_effort") is not None:
         chips.insert(-1, _chip(f"requested reasoning effort: {_esc(cfg['reasoning_effort'])}"))
     hits = cache_hits(results)
@@ -339,27 +345,34 @@ def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
             "Single-stream, batch = 1 · several tokens per stream update",
             ["category", "passes", "TTFT p50", "TTFT p99",
              "update p50 (ms)", "update p99 (ms)", "tok/update", "decode med",
-             "spread", "±IQR", "CV"],
+             "decode weighted", "spread", "±IQR", "CV"],
             [[_esc(r["category"].replace("_", " ")), r["runs"], _fmt(r["ttft_p50"]),
               _gate(r["ttft_p99"], r["ttft_p99_ok"]),
               _fmt(r["update_p50"]), _gate(r["update_p99"], r["tail_ok"]),
               _fmt(r["tok_per_update"], 2),
-              _fmt(r["decode_med"]), _spread(dp, ddom), _fmt(r["decode_iqr"]),
+              _fmt(r["decode_med"]), _fmt(r["decode_weighted"]),
+              _spread(dp, ddom), _fmt(r["decode_iqr"]),
               _fmt((r["decode_cv"] or 0) * 100, 1, "%")]
              for r, dp in zip(rows, dpass)]))
+        out.append("<p><em>decode weighted = token-weighted decode, "
+                   "Σ(tokens−1)/Σ(decode wall) over runs with a decode wall and "
+                   "&gt;1 token (same definition as per-run decode).</em></p>")
     elif rows:
         out.append(_table(
             "Single-stream, batch = 1",
             ["category", "passes", "TTFT p50", "TTFT p99",
-             "ITL 1% low", "ITL med", "ITL 99% high", "decode med", "spread", "±IQR",
-             "CV"],
+             "ITL 1% low", "ITL med", "ITL 99% high", "decode med",
+             "decode weighted", "spread", "±IQR", "CV"],
             [[_esc(r["category"].replace("_", " ")), r["runs"], _fmt(r["ttft_p50"]),
               _gate(r["ttft_p99"], r["ttft_p99_ok"]),
               _gate(r["itl_low1"], r["tail_ok"]), _fmt(r["itl_med"]),
               _gate(r["itl_high99"], r["tail_ok"]), _fmt(r["decode_med"]),
-              _spread(dp, ddom), _fmt(r["decode_iqr"]),
+              _fmt(r["decode_weighted"]), _spread(dp, ddom), _fmt(r["decode_iqr"]),
               _fmt((r["decode_cv"] or 0) * 100, 1, "%")]
              for r, dp in zip(rows, dpass)]))
+        out.append("<p><em>decode weighted = token-weighted decode, "
+                   "Σ(tokens−1)/Σ(decode wall) over runs with a decode wall and "
+                   "&gt;1 token (same definition as per-run decode).</em></p>")
     if conc:
         if any(c["multiturn"] for c in conc):
             # Multiturn mode: level counts simultaneous sessions, req counts
@@ -367,9 +380,11 @@ def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
             # seed turn is its own column (it queues behind other seeds).
             out.append(_table(
                 "Concurrency sweep · multiturn sessions (TTFT = replay turns)",
-                ["level", "ok/req", "aggregate t/s", "replay TTFT p50", "replay TTFT p99",
+                ["level", "ok/req", "end-to-end t/s", "decode t/s (weighted)",
+                 "replay TTFT p50", "replay TTFT p99",
                  "seed TTFT p50", "replay hit med", "per-req decode med", "per-req spread"],
-                [[c["level"], f"{c['ok']}/{c['requests']}", _fmt(c["aggregate_tps"]),
+                [[c["level"], f"{c['ok']}/{c['requests']}", _fmt(c["end_to_end_tps"]),
+                  _fmt(c["aggregate_decode_tps"]),
                   _fmt(c["ttft_p50"]), _gate(c["ttft_p99"], c["ttft_p99_ok"]),
                   _fmt(c["seed_ttft_p50"]),
                   f"{c['replay_hit_med'] * 100:.0f}%" if c["replay_hit_med"] is not None else "—",
@@ -378,9 +393,10 @@ def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
         else:
             out.append(_table(
                 "Concurrency sweep",
-                ["level", "ok/req", "aggregate t/s", "TTFT p50", "TTFT p99", "per-req decode med",
-                 "per-req spread"],
-                [[c["level"], f"{c['ok']}/{c['requests']}", _fmt(c["aggregate_tps"]),
+                ["level", "ok/req", "end-to-end t/s", "decode t/s (weighted)",
+                 "TTFT p50", "TTFT p99", "per-req decode med", "per-req spread"],
+                [[c["level"], f"{c['ok']}/{c['requests']}", _fmt(c["end_to_end_tps"]),
+                  _fmt(c["aggregate_decode_tps"]),
                   _fmt(c["ttft_p50"]), _gate(c["ttft_p99"], c["ttft_p99_ok"]),
                   _fmt(c["decode_med"]), _spread(cp, cdom, what="requests")]
                  for c, cp in zip(conc, cpass)]))
@@ -390,24 +406,38 @@ def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
         for d, pp in zip(pre, ppass):
             if d["skipped"]:
                 body.append([f"{int(d['target_depth']):,}", "—", "—", "—", "<em>skipped</em>",
-                             "—", "—"])
+                             "—", "—", "—"])
             else:
+                share = d.get("cached_share_med")
                 body.append([f"{int(d['target_depth']):,}", _fmt(d["prompt_tokens_med"], 0),
                              _fmt(d["ttft_p50"]),
                              _gate(d["pp_low1"], d["pp_tail_ok"]), _fmt(d["pp_med"]),
                              _gate(d["pp_p99"], d["pp_tail_ok"]),
-                             _spread(pp, pdom, 0, what="samples")])
-        if cfg.get("prefill_cacheable"):
-            pre_title = "Prefill sweep · warm (deliberately cacheable)"
-        elif "prefill_cacheable" not in cfg:
-            pre_title = "Prefill sweep · legacy pre-P3 (warmth not provable)"
-        else:
-            pre_title = "Prefill sweep · cold prefix cache"
+                             _spread(pp, pdom, 0, what="samples"),
+                             f"{share * 100:.0f}%" if share is not None else "—"])
+        pre_title = {"warm": "Prefill sweep · warm (deliberately cacheable)",
+                     "legacy": "Prefill sweep · legacy pre-P3 (warmth not provable)",
+                     "cold": "Prefill sweep · cold prefix cache"}[prefill_cache_state(cfg)]
+        _hot = [d for d in pre if not d.get("skipped")
+                and d.get("cached_share_med") is not None
+                and d["cached_share_med"] >= 0.5 and d.get("cacheable") is not True]
         out.append(_table(
             pre_title,
             ["target depth", "prompt tok med", "TTFT p50", "PP 1% low", "PP median", "PP 99% high",
-             "spread"],
+             "spread", "prefix-cache hit (med)"],
             body))
+        if _hot:
+            depths = ", ".join(f"~{int(d['target_depth']):,}" for d in _hot)
+            if prefill_cache_state(cfg) == "legacy":
+                nonce_txt = ("Those legacy passes may have sent byte-identical prompts "
+                             "(no per-pass nonce was recorded).")
+            else:
+                nonce_txt = ("Each pass should already carry a fresh nonce (only "
+                             "--prefill-cacheable sends a cacheable prompt); a persistent "
+                             "KV tier (RAM/SSD) can still serve a warm prefix across passes.")
+            out.append(f"<p><strong>⚠️ At {depths} tokens the server reported ≥50% of "
+                       f"prompt tokens as prefix-cache hits: those rows measure cache "
+                       f"reuse, not prompt processing.</strong> {_esc(nonce_txt)}</p>")
     if mt:
         reported = any(r["reported"] for r in mt)
         body = []
@@ -664,7 +694,9 @@ def _footer(results, env, cfg) -> str:
     if ch:
         bits.append(f"Corpus hash <code>{_esc(ch)}</code>.")
     if env.get("revision"):
-        bits.append(f"Code revision <code>{_esc(env['revision'][:12])}</code>.")
+        _rev = str(env["revision"])
+        _rev_short = _rev[:12] + ("-dirty" if _rev.endswith("-dirty") else "")
+        bits.append(f"Code revision <code>{_esc(_rev_short)}</code>.")
     m = results.get("measurement")
     if m:
         bits.append(f"Timing <code>{_esc(str(m.get('timing', '?')))}</code>, "

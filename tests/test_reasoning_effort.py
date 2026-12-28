@@ -123,3 +123,46 @@ def test_invalid_config_effort(tmp_path):
     cfg.write_text('{"reasoning_effort": 0}')
     with pytest.raises(SystemExit, match="reasoning_effort"):
         main(["run", "--endpoint", "http://invalid", "--model", "mock", "--config", str(cfg)])
+
+
+def test_gallery_prefill_chip_and_mismatch_flag(tmp_path):
+    from betterbench.gallery import mismatch_chips
+    warm = {"corpus_version": "1", "config": {"unique_nonce": True,
+                                              "prefill_cacheable": True},
+            "prefill": [{"target_depth": 8000, "pp_tps": [20]}]}
+    cold = {"corpus_version": "1", "config": {"unique_nonce": True,
+                                              "prefill_cacheable": False},
+            "prefill": [{"target_depth": 8000, "pp_tps": [20]}]}
+    chips = mismatch_chips(warm, cold)
+    assert any("prefill cacheable" in c for c in chips), chips
+    from betterbench.gallery import render_gallery
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "results.json").write_text(json.dumps(warm))
+    gallery = render_gallery(tmp_path)
+    assert "prefill: warm (deliberately cacheable)" in gallery
+
+
+def test_gallery_mismatch_flags_per_prompt_temperature_overrides():
+    from betterbench.gallery import mismatch_chips
+    a = {"corpus_version": "1", "config": {"unique_nonce": True, "temperature": 0.6},
+         "single_stream": {"conv": [{"ok": True, "temperature": 0.6}],
+                           "struct": [{"ok": True, "temperature": 0.0}]}}
+    b = {"corpus_version": "1", "config": {"unique_nonce": True, "temperature": 0.6},
+         "single_stream": {"conv": [{"ok": True, "temperature": 0.6}]}}
+    chips = mismatch_chips(a, b)
+    assert any("per-prompt temperature overrides" in c for c in chips), chips
+    same = mismatch_chips(b, b)
+    assert not any("per-prompt temperature" in c for c in same), same
+
+
+def test_gallery_mismatch_catches_temperature_reassignment():
+    from betterbench.gallery import mismatch_chips
+    a = {"corpus_version": "1", "config": {"unique_nonce": True, "temperature": 0.6},
+         "single_stream": {"conv": [{"ok": True, "temperature": 0.6}],
+                           "struct": [{"ok": True, "temperature": 0.0}]}}
+    b = {"corpus_version": "1", "config": {"unique_nonce": True, "temperature": 0.6},
+         "single_stream": {"conv": [{"ok": True, "temperature": 0.0}],
+                           "struct": [{"ok": True, "temperature": 0.6}]}}
+    chips = mismatch_chips(a, b)
+    assert any("per-prompt temperature overrides" in c for c in chips), chips
+    assert not any("per-prompt temperature" in c for c in mismatch_chips(a, a))

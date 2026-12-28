@@ -214,6 +214,7 @@ class RunResult:
     # because the server sent no usage). Recorded per run so an aggregate can
     # say which runs rest on a guess.
     token_source: str | None = None
+    temperature: float | None = None        # effective per-run sampling temperature
     total_tps: float | None = None
     pp_tps: float | None = None                          # prompt-processing (prefill) t/s
     prompt_tokens: int | None = None

@@ -98,13 +98,20 @@ def _category_row(cat: str, recs: list[dict]) -> dict:
     ok = [r for r in recs if r.get("ok")]
     n_ok = len(ok)
     tot_chunks = int(np.sum(chunks)) if chunks else 0
-    # Token-weighted decode aggregate: sum(completion_tokens)/sum(decode_wall)
-    # over the runs that recorded both. Median-of-per-run-rates answers a
-    # different question (typical run); this one answers "tokens per decode
-    # second across the category" and is the headline the review asked for.
-    w_tok = sum((r.get("completion_tokens") or 0) for r in ok
-                if r.get("decode_wall_ms"))
-    w_wall = sum(r["decode_wall_ms"] for r in ok if r.get("decode_wall_ms")) / 1000.0
+    # Token-weighted decode aggregate over the eligible runs, with the same
+    # token definition as per-run decode_tps in client.py
+    # (completion_tokens or n_chunks, minus the first token): median-of-rates
+    # answers "typical run", this answers "decode tokens per decode second
+    # across the category". Mirroring the client expression keeps a
+    # zero-token usage record with chunks in both populations.
+    def _eff_tokens(r):
+        return r.get("completion_tokens") or r.get("n_chunks") or 0
+    # Same population and token definition as per-run decode_tps
+    # ((tokens - 1) / decode_wall): eligible runs have a decode wall and more
+    # than one token; the first token belongs to TTFT.
+    _elig = [r for r in ok if r.get("decode_wall_ms") and _eff_tokens(r) > 1]
+    w_tok = sum(_eff_tokens(r) - 1 for r in _elig)
+    w_wall = sum(r["decode_wall_ms"] for r in _elig) / 1000.0
     row = {
         # Sample counts behind each tail, so the reader (and the gate) can see
         # what a percentile actually rests on.
@@ -268,6 +275,45 @@ def concurrency_rows(results: dict) -> list[dict]:
     return rows
 
 
+def temperature_overrides(results: dict, cfg: dict) -> list[float]:
+    """Distinct per-prompt temperatures recorded on single-stream runs that
+    differ from the run-level sampling label (e.g. basalt-bench fixtures)."""
+    temps = sorted({float(r["temperature"])
+                    for recs in results.get("single_stream", {}).values()
+                    for r in recs if r.get("temperature") is not None})
+    run_temp = 0.0 if cfg.get("greedy") else cfg.get("temperature")
+    if run_temp is not None and set(temps) <= {float(run_temp)}:
+        return []
+    return temps
+
+
+def temperature_by_category(results: dict) -> dict[str, list[float]]:
+    """Recorded per-prompt temperatures grouped by category: {cat: [temps]}.
+    Comparing assignments per category catches reassignment (conv 0.6/struct
+    0.0 vs conv 0.0/struct 0.6) that a set of distinct values would miss."""
+    out: dict[str, list[float]] = {}
+    for cat, recs in (results.get("single_stream") or {}).items():
+        temps = sorted({float(r["temperature"]) for r in recs
+                        if r.get("temperature") is not None})
+        if temps:
+            out[cat] = temps
+    return out
+
+
+def prefill_cache_state(cfg: dict) -> str:
+    """'warm' | 'cold' | 'legacy': how a prefill sweep was sent, based only on
+    what the envelope proves. Pre-P3 runs had no `prefill_cacheable` field and
+    followed `unique_nonce`; nonce=True already meant a fresh nonce per pass,
+    so those runs are cold, not legacy."""
+    if cfg.get("prefill_cacheable"):
+        return "warm"
+    if "prefill_cacheable" in cfg:
+        return "cold"
+    if cfg.get("unique_nonce") is True:
+        return "cold"
+    return "legacy"
+
+
 def prefill_rows(results: dict) -> list[dict]:
     """Per-depth prefill rows. Shared by the markdown and HTML reports."""
     rows = []
@@ -278,13 +324,11 @@ def prefill_rows(results: dict) -> list[dict]:
         pt = summarize(d.get("prompt_tokens", []))
         td = summarize(d.get("ttft_ms", []))
         pp = summarize(d.get("pp_tps", []), rate_like=True)
-        # Prefer the runner's per-run share (aligned by run). For old files that
-        # predate `cached_share`, zip only when both filtered series have the
-        # same length; otherwise leave the share unknown instead of mispairing.
-        shares = d.get("cached_share")
-        if shares is None:
-            ct, pt_list = d.get("cached_tokens", []), d.get("prompt_tokens", [])
-            shares = [c / p for c, p in zip(ct, pt_list) if p] if len(ct) == len(pt_list) else []
+        # Only the runner's per-run share is trustworthy. Equal length of two
+        # independently filtered lists does not prove per-run alignment (a
+        # single missing prompt or cached value shifts every pair), so legacy
+        # files without `cached_share` leave the share unknown.
+        shares = d.get("cached_share") or []
         sh = summarize(shares)
         rows.append({
             "target_depth": d["target_depth"], "skipped": False,
@@ -396,8 +440,45 @@ def build_measurement(results: dict) -> dict:
     # measurement block still says where the token counts came from.
     for key in ("prefill", "concurrency"):
         for row in results.get(key, []):
-            for ts in row.get("token_sources", []):
+            if row.get("skipped"):
+                continue
+            ts_list = row.get("token_sources")
+            if ts_list:
+                for ts in ts_list:
+                    counts[ts] = counts.get(ts, 0) + 1
+            else:
+                # A measured legacy row without provenance is unknown, never
+                # silently absorbed into a known headline. Count runs, not
+                # rows: a legacy row with 48 successful requests is 48 unknown
+                # runs, and a row with zero successful runs adds nothing.
+                if key == "prefill":
+                    runs = len(row.get("prompt_tokens") or [])
+                else:
+                    runs = int(row.get("ok") or 0)
+                if runs:
+                    counts["unknown"] = counts.get("unknown", 0) + runs
+    # Cache phase (multiturn): per-turn token sources when recorded; legacy
+    # turns without the field are unknown, never silently dropped.
+    cache = results.get("cache")
+    if isinstance(cache, dict):
+        for sess in cache.get("sessions", []) or []:
+            # Every recorded turn is a measured call (cache_sweep only appends
+            # successful turns); a legacy turn without token_source — even one
+            # whose prompt_tokens the server never reported — is unknown.
+            for turn in sess.get("turns", []) or []:
+                ts = turn.get("token_source") or "unknown"
                 counts[ts] = counts.get(ts, 0) + 1
+    # Paired A/B envelopes: per-call sources when recorded; legacy files only
+    # know the pair count (two calls per pair), counted as unknown calls.
+    if "pairs" in results:
+        ts_ab = results.get("token_sources")
+        if ts_ab:
+            seq = ts_ab.values() if isinstance(ts_ab, dict) else [ts_ab]
+            for lst in seq:
+                for ts in lst:
+                    counts[ts] = counts.get(ts, 0) + 1
+        elif int(results.get("pairs") or 0):
+            counts["unknown"] = counts.get("unknown", 0) + 2 * int(results["pairs"])
     if not counts:
         tokenization = "unknown"
     elif set(counts) == {"server_usage"}:
@@ -449,27 +530,35 @@ def render_markdown(results: dict) -> str:
              f"`{fp.get('model','?')}`  ·  **host**: {fp.get('host','?')}")
     bits = [f"- **corpus**: v{results.get('corpus_version','?')}",
             f"**sampling**: {'greedy' if cfg.get('greedy') else 'temp '+str(cfg.get('temperature'))}"]
+    overrides = temperature_overrides(results, cfg)
+    if overrides:
+        bits.append("**per-prompt temperature overrides**: " +
+                    ", ".join(str(t) for t in overrides))
     if cfg.get("reasoning_effort") is not None:
         bits.append(f"**requested reasoning effort**: {cfg['reasoning_effort']}")
     # passes/cat describes the single-stream phase; on a prefill- or
     # concurrency-only run it would be a number nothing was measured with.
     if results.get("single_stream"):
         bits.append(f"**passes/cat**: {cfg.get('runs_per_category')}")
-    bits.append(f"corpus prefix-cache: {'cold (nonce)' if cfg.get('unique_nonce') else 'warm'}")
-    if cfg.get("prefill_cacheable"):
-        # Deliberately warm: never call this cold. The cache-hit warning below
-        # still applies, and the prefill table caption says warm as well.
-        bits.append("**prefill**: warm (deliberately cacheable — prefix-cache "
-                    "reuse is the measurement target)")
-    elif "prefill_cacheable" not in cfg:
-        # Pre-P3 results predate the field. With unique_nonce=false (or an
-        # absent/empty config) the prefill prompts were byte-identical, so
-        # warmth cannot be proven and "cold" would be a false claim.
-        bits.append("**prefill**: legacy pre-P3 run (warmth not provable; with "
-                    "unique_nonce=false the corpus nonce also applied to "
-                    "prefill — prefix-cache hits possible)")
+    if "unique_nonce" not in cfg:
+        bits.append("**corpus prefix-cache**: unproven (legacy envelope, no field)")
     else:
-        bits.append("**prefill**: cold (fresh nonce per pass, independent of the corpus nonce)")
+        bits.append(f"corpus prefix-cache: {'cold (nonce)' if cfg.get('unique_nonce') else 'warm'}")
+    if results.get("prefill"):
+        # Only claim a prefill state when a prefill section was measured.
+        state = prefill_cache_state(cfg)
+        if state == "warm":
+            # Deliberately warm: never call this cold. The cache-hit warning
+            # below still applies, and the prefill table caption says warm too.
+            bits.append("**prefill**: warm (deliberately cacheable — prefix-cache "
+                        "reuse is the measurement target)")
+        elif state == "legacy":
+            # Warmth is not provable and "cold" would be a false claim.
+            bits.append("**prefill**: legacy pre-P3 run (warmth not provable; with "
+                        "unique_nonce=false or absent the corpus nonce also applied "
+                        "to prefill — prefix-cache hits possible)")
+        else:
+            bits.append("**prefill**: cold (fresh nonce per pass, independent of the corpus nonce)")
     hits = cache_hits(results)
     if hits:
         bits.append(f"**⚠️ {hits} requests served from the server's prefix cache — "
@@ -507,7 +596,10 @@ def render_markdown(results: dict) -> str:
                      "update arrive together. **update "
                      "p50/p99** is the measured wall-clock gap between updates "
                      "(p99 is the stutter); **tok/update** is how many tokens land "
-                     "per update. TTFT in ms; decode = per-run tok/s.\n")
+                     "per update. TTFT in ms; decode (med) = median per-run tok/s; "
+                     "**decode (wght)** = token-weighted decode, "
+                     "Σ(tokens−1)/Σ(decode wall) over runs with a decode wall and "
+                     ">1 token (same definition as per-run decode).\n")
             L.append("| category | passes | TTFT p50 | TTFT p99 | update p50 (ms) | update p99 (ms) | tok/update | decode t/s (med) | decode t/s (wght) | ±IQR | CV |")
             L.append("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
             for r in rows:
@@ -521,7 +613,10 @@ def render_markdown(results: dict) -> str:
             L.append("ITL columns are tokens/sec: **1% low** = slowest tokens (stutter), "
                      "**median**, **99% high** = fastest. This server delivers one token "
                      "per update, so the update gap *is* the inter-token latency. "
-                     "TTFT in ms; decode = per-run tok/s.\n")
+                     "TTFT in ms; decode (med) = median per-run tok/s; "
+                     "**decode (wght)** = token-weighted decode, "
+                     "Σ(tokens−1)/Σ(decode wall) over runs with a decode wall and "
+                     ">1 token (same definition as per-run decode).\n")
             L.append("| category | passes | TTFT p50 | TTFT p99 | ITL 1% low | ITL median | ITL 99% high | decode t/s (med) | decode t/s (wght) | ±IQR | CV |")
             L.append("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
             for r in rows:
@@ -634,12 +729,17 @@ def render_markdown(results: dict) -> str:
                      f"{_gate(d['pp_p99'], d['pp_tail_ok'])} | {share_txt} |")
         if hot:
             depths = ", ".join(f"~{d}" for d, _ in hot)
+            if prefill_cache_state(cfg) == "legacy":
+                nonce_txt = ("Those legacy passes may have sent byte-identical "
+                             "prompts (no per-pass nonce was recorded).")
+            else:
+                nonce_txt = ("Each pass should already carry a fresh nonce (only "
+                             "`--prefill-cacheable` sends a cacheable prompt); a "
+                             "persistent KV tier (RAM/SSD) can still serve a warm "
+                             "prefix across passes.")
             L.append(f"\n*⚠️ At {depths} tokens the server reported ≥50% of prompt "
                      f"tokens as prefix-cache hits: those rows measure cache reuse, "
-                     f"not prompt processing. Each pass should already carry a fresh "
-                     f"nonce (only `--prefill-cacheable` sends a cacheable prompt); "
-                     f"a persistent KV tier (RAM/SSD) can still serve a warm prefix "
-                     f"across passes.*")
+                     f"not prompt processing. {nonce_txt}*")
         skipped = [str(d["target_depth"]) for d in prefill if d.get("skipped")]
         if skipped:
             ctx = results.get("env", {}).get("max_model_len")
@@ -720,6 +820,21 @@ def render_ab_markdown(ab: dict) -> str:
     effort = (ab.get("config") or {}).get("reasoning_effort")
     if effort is not None:
         L.append(f"- **requested reasoning effort**: {effort}")
+    temps = sorted({float(x) for x in (ab.get("temperatures") or []) if x is not None})
+    if temps:
+        L.append("- **per-prompt temperatures**: " + ", ".join(str(x) for x in temps))
+    meas = ab.get("measurement") or {}
+    if meas.get("tokenization"):
+        L.append(f"- **measurement**: {meas.get('timing', '?')} · "
+                 f"tokenization {meas['tokenization']}")
+    srcs = ab.get("token_sources") or []
+    if isinstance(srcs, dict):
+        srcs = [x for lst in srcs.values() for x in (lst or [])]
+    if srcs:
+        from collections import Counter
+        counts = Counter(srcs)
+        L.append("- **token sources**: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(counts.items())))
     mde = ab.get("target_mde_pct", 1.0)
     L.append(f"- paired CV of decode diff: {ab['paired_cv']*100:.2f}%  ·  "
              f"pairs needed for {mde}% MDE: ~{ab['pairs_needed_for_mde']}\n")

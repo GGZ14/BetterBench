@@ -25,7 +25,7 @@ import numpy as np
 
 from .html_report import _pretty_ts
 from .metrics import paired_compare
-from .report import (combined_score, concurrency_rows, phases_present,
+from .report import (temperature_by_category, temperature_overrides,prefill_cache_state, combined_score, concurrency_rows, phases_present,
                      prefill_rows, report_is_batched, single_rows)
 
 
@@ -131,10 +131,21 @@ def run_manifest(e: RunEntry) -> dict:
              "corpus v" + str(res.get("corpus_version", "?"))]
     chips.append("greedy" if cfg.get("greedy")
                  else f"temp {cfg.get('temperature')}")
+    if temperature_overrides(res, cfg):
+        chips.append("per-prompt temperature overrides: " +
+                     ", ".join(str(t) for t in temperature_overrides(res, cfg)))
     if cfg.get("reasoning_effort") is not None:
         chips.append(f"requested reasoning effort: {cfg['reasoning_effort']}")
-    chips.append("cold prefix cache (nonce)" if cfg.get("unique_nonce")
-                 else "warm prefix cache")
+    if "unique_nonce" not in cfg:
+        chips.append("corpus prefix cache: unproven (legacy envelope)")
+    else:
+        chips.append("corpus prefix cache: cold (nonce)" if cfg.get("unique_nonce")
+                     else "corpus prefix cache: warm")
+    if res.get("prefill"):
+        chips.append({"warm": "prefill: warm (deliberately cacheable)",
+                      "cold": "prefill: cold (fresh nonce per pass)",
+                      "legacy": "prefill: legacy pre-P3 (warmth not provable)"
+                      }[prefill_cache_state(cfg)])
     if cfg.get("concurrency_multiturn"):
         chips.append("multiturn concurrency")
     notes = env.get("notes")
@@ -188,7 +199,8 @@ def _sampling_label(res: dict) -> str:
 def mismatch_chips(a: dict, b: dict) -> list[str]:
     """The pair page's comparability band: what differs between the two
     `results.json` files, in this order — corpus version, sampling
-    (greedy vs temperature), reasoning effort, concurrency mode, host, and
+    (greedy vs temperature, per-prompt temperature overrides), reasoning
+    effort, concurrency mode, corpus nonce, prefill cacheable, host, and
     each `env.notes` key of the union of both files whose value differs or
     is present on only one side. Missing sides render as —. `[]` when
     everything matches. Total: any pair of `results.json` dicts returns a
@@ -203,6 +215,13 @@ def mismatch_chips(a: dict, b: dict) -> list[str]:
     sb = _sampling_label(b)
     if sa != sb:
         chips.append(f"{sa} vs {sb}")
+    ta = temperature_by_category(a)
+    tb = temperature_by_category(b)
+    if ta != tb:
+        def fmt(m):
+            return ", ".join(f"{c}={','.join(str(x) for x in m[c])}"
+                             for c in sorted(m)) or "—"
+        chips.append(f"per-prompt temperature overrides: {fmt(ta)} vs {fmt(tb)}")
     ra = (a.get("config") or {}).get("reasoning_effort")
     rb = (b.get("config") or {}).get("reasoning_effort")
     if ra != rb:
@@ -213,6 +232,12 @@ def mismatch_chips(a: dict, b: dict) -> list[str]:
         chips.append(
             f"concurrency: {'multiturn' if ma else 'single-shot'} vs "
             f"{'multiturn' if mb else 'single-shot'}")
+    for field, label in (("unique_nonce", "corpus nonce"),
+                         ("prefill_cacheable", "prefill cacheable")):
+        va = (a.get("config") or {}).get(field)
+        vb = (b.get("config") or {}).get(field)
+        if va != vb:
+            chips.append(f"{label}: {_or_dash(va)} vs {_or_dash(vb)}")
     ha = (a.get("env") or {}).get("host")
     hb = (b.get("env") or {}).get("host")
     if ha != hb:

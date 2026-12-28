@@ -132,6 +132,7 @@ async def cache_sweep(endpoint: str, model: str, cfg: Config, log=print,
                 "noncached_tps": (max(0, pt - ct) / (r.ttft_ms / 1000.0)
                                   if pt and ct is not None and r.ttft_ms else None),
                 "completion_tokens": r.completion_tokens, "decode_tps": r.decode_tps,
+                "token_source": getattr(r, "token_source", None),
             })
         out["sessions"].append({"session": s, "turns": turns, "stopped": stopped})
         if stopped:

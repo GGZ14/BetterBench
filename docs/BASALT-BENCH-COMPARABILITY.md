@@ -1,0 +1,39 @@
+# Basalt-bench-compatible BetterBench fixtures
+
+`config/bb-basalt-bench-fixtures.json` + `config/basalt-bench-corpus/` measure
+the three basalt-bench decode fixtures **conv**, **struct** and **prose** through
+the OpenAI chat API so that their timings can be compared directly with
+`basalt-bench -t conv,struct,prose`:
+
+| Category | Prompt | max_tokens | temperature |
+|---|---|---:|---:|
+| conv | Explain how a B-tree differs from an LSM tree, with a worked example of each. About 600 words. | 1200 | 0.6 |
+| struct | JSON array describing eight realistic software deployment checks (`check`, `purpose`, `expected`, `failure_action`) | 8192 | 0.0 |
+| prose | Write an essay on the Odyssey. | 1200 | 0.6 |
+
+Per-prompt `temperature` is a corpus field (`Prompt.temperature`) and overrides
+the run temperature; `chat_template_kwargs: {"enable_thinking": false}` matches
+basalt-bench's chat-templated prompt with thinking off. Long-output raw
+throughput is a separate measurement and is intentionally not part of this
+profile.
+
+Example:
+
+```bash
+python3 -m betterbench.cli run --no-update-check \
+  --endpoint http://127.0.0.1:8080/v1 --model '<your-model>' \
+  --corpus config/basalt-bench-corpus --config config/bb-basalt-bench-fixtures.json \
+  --no-html --out results-basalt-fixtures.json
+```
+
+## Remaining caveats (still not identical to basalt-bench)
+
+- BetterBench times the client-side HTTP stream (`client_http_stream`, tunnel
+  and client parsing included); basalt-bench reports engine-internal decode
+  timing (`decode_ms`, `tok_s`) with speculation statistics. Compare decode
+  throughput and ordering, not exact milliseconds.
+- basalt-bench enables `--grammar on` for `struct`; BetterBench sends plain
+  chat requests. Grammar-constrained output changes decode work.
+- basalt-bench sends pre-tokenized chat-templated token IDs from `conv.ids`,
+  `struct.ids`, `prose.ids`; BetterBench sends text rendered by the server's
+  chat template. Token counts should be checked against `usage.prompt_tokens`.

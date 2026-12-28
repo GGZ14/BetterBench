@@ -37,15 +37,27 @@ def _extra_body(cfg: Config) -> dict | None:
     return body or None
 
 
+def _effective_tokens(r) -> int:
+    """The client's token definition (completion_tokens or n_chunks), so the
+    weighted aggregates aggregate exactly the population per-run decode_tps
+    was computed on — including fallback runs and zero-token usage records."""
+    return (getattr(r, "completion_tokens", None)
+            or getattr(r, "n_chunks", None) or 0)
+
+
 async def _one(endpoint: str, model: str, p: Prompt, cfg: Config,
                rng: random.Random, api_key: str | None = None) -> RunResult:
     msgs = with_nonce(p.messages, nonce(rng)) if cfg.unique_nonce else p.messages
-    return await stream_chat(
+    temp = p.temperature if p.temperature is not None else cfg.effective_temp()
+    res = await stream_chat(
         endpoint, model, msgs,
-        max_tokens=p.max_tokens, temperature=cfg.effective_temp(),
+        max_tokens=p.max_tokens,
+        temperature=temp,
         top_p=cfg.top_p, top_k=cfg.top_k, seed=cfg.seed,
         category=p.category, prompt_id=p.id, timeout=cfg.timeout_s,
         api_key=api_key, extra_body=_extra_body(cfg))
+    res.temperature = temp
+    return res
 
 
 # --------------------------------------------------------------------------- #
@@ -151,23 +163,31 @@ async def concurrency_sweep(endpoint: str, model: str,
         await asyncio.gather(*(worker(i) for i in range(n_tasks)))
         wall = time.perf_counter() - t0
         ok = [r for r in recs if r.ok]
-        comp = sum((r.completion_tokens or 0) for r in ok)
+        comp = sum(_effective_tokens(r) for r in ok)
+        # Numerator and denominator of the weighted decode rate must cover the
+        # same runs and the same token definition as per-run decode_tps
+        # ((tokens - 1) / decode_wall; the first token belongs to TTFT): a run
+        # without decode_wall_ms, or with <=1 token, contributes neither.
+        _elig = [r for r in ok if (getattr(r, "decode_wall_ms", None) or 0.0) > 0
+                 and _effective_tokens(r) > 1]
+        comp_decode = sum(_effective_tokens(r) - 1 for r in _elig)
         # Two aggregates, deliberately separate (review R6): the token-weighted
-        # decode rate sum(completion_tokens)/sum(decode_wall) — queueing and
-        # inter-request pauses excluded, comparable across levels — and the
-        # end-to-end wall value comp/wall, which includes them. aggregate_tps
+        # decode rate sum((tokens-1))/sum(decode_wall) over eligible runs —
+        # queueing and inter-request pauses excluded, comparable across levels —
+        # and the end-to-end wall value comp/wall, which includes them. aggregate_tps
         # keeps its historical name/value for old readers; end_to_end_tps is
         # the explicit label.
         decode_wall_s = sum((getattr(r, "decode_wall_ms", None) or 0.0)
-                            for r in ok) / 1000.0
+                            for r in _elig) / 1000.0
         row = {
             "level": level,
             "requests": planned if multiturn else len(recs),
             "ok": len(ok), "wall_s": wall,
             "aggregate_tps": (comp / wall) if wall else 0.0,
             "end_to_end_tps": (comp / wall) if wall else 0.0,
-            "aggregate_decode_tps": (comp / decode_wall_s) if decode_wall_s > 0
+            "aggregate_decode_tps": (comp_decode / decode_wall_s) if decode_wall_s > 0
                                     else None,
+            "decode_tokens": comp_decode,
             "decode_wall_s": decode_wall_s,
             "ttft_ms": [r.ttft_ms for r in ok if r.ttft_ms],
             "decode_tps": [r.decode_tps for r in ok if r.decode_tps],
@@ -308,6 +328,8 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
     a_itl: list[float] = []; b_itl: list[float] = []
     batched = False
     n_failed = 0
+    call_temps: list[float] = []
+    call_sources: list[str] = []
 
     def med(samples):
         return float(np.median(samples)) if samples else None
@@ -317,10 +339,13 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
         # correct when the box is one server, and the keys are equal when they
         # are not.
         key = api_key_a if ep == endpoint_a else api_key_b
+        temp = p.temperature if p.temperature is not None else cfg.effective_temp()
         r = await stream_chat(ep, model, msgs, max_tokens=p.max_tokens,
-                             temperature=cfg.effective_temp(), top_p=cfg.top_p,
+                             temperature=temp,
+                             top_p=cfg.top_p,
                              top_k=cfg.top_k, seed=cfg.seed, timeout=cfg.timeout_s,
                              api_key=key, extra_body=_extra_body(cfg))
+        r.temperature = temp
         if not r.ok:
             # A pair only counts when BOTH calls succeed, so a mis-keyed
             # endpoint 401s every call and the sweep would otherwise end as a
@@ -351,6 +376,11 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
                 and ma is not None and mb is not None:
             a_tps.append(ra.decode_tps); b_tps.append(rb.decode_tps)
             a_itl.append(ma); b_itl.append(mb)
+            # Provenance covers measured pairs only: warmup and unpaired calls
+            # are not measurement runs and must not enter the counts.
+            call_temps += [ra.temperature, rb.temperature]
+            call_sources += [getattr(ra, "token_source", None) or "unknown",
+                             getattr(rb, "token_source", None) or "unknown"]
             if ra.chunking == "batched" or rb.chunking == "batched":
                 batched = True
         if len(a_tps) >= cfg.ab_min_pairs:
@@ -378,6 +408,7 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
                  if len(a_tps) > 1 else 0.0)
     return {
         "endpoint_a": endpoint_a, "endpoint_b": endpoint_b, "model": model,
+        "token_sources": call_sources, "temperatures": call_temps,
         "pairs": len(a_tps), "decode_tps": tps.as_dict(),
         "gap_median": {**itl.as_dict(), "batched": batched},
         "conf": cfg.conf, "target_mde_pct": cfg.target_mde_pct,

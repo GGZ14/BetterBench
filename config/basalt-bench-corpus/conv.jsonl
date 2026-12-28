@@ -1,0 +1,1 @@
+{"id":"basalt-conv-v1","category":"conv","input_len_bucket":"short","output_len_bucket":"medium","max_tokens":1200,"temperature":0.6,"messages":[{"role":"user","content":"Explain how a B-tree differs from an LSM tree, with a worked example of each. About 600 words."}]}

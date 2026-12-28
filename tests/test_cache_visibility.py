@@ -67,13 +67,15 @@ def test_prefill_shows_cached_share_and_warns_on_a_warm_sweep():
     base = {"corpus_version": "1", "config": {"unique_nonce": False, "temperature": 0.7}}
     warm = {**base, "prefill": [{"target_depth": 8000, "prompt_tokens": [8000, 8000],
                                  "ttft_ms": [40, 42], "pp_tps": [200, 190],
-                                 "cached_tokens": [7900, 7900], "cacheable": False}]}
+                                 "cached_tokens": [7900, 7900],
+                                 "cached_share": [0.9875, 0.9875], "cacheable": False}]}
     md = render_markdown(warm)
     assert "prefix-cache hit (med)" in md and "99%" in md
     assert "measure cache reuse" in md
     cold = {**base, "prefill": [{"target_depth": 8000, "prompt_tokens": [8000, 8000],
                                  "ttft_ms": [400, 420], "pp_tps": [20, 19],
-                                 "cached_tokens": [0, 0], "cacheable": False}]}
+                                 "cached_tokens": [0, 0], "cached_share": [0.0, 0.0],
+                                 "cacheable": False}]}
     assert "measure cache reuse" not in render_markdown(cold)
 
 
@@ -104,6 +106,7 @@ def test_legacy_no_nonce_config_is_not_labelled_cold_per_pass():
                               "prefill": [{"target_depth": 8000,
                                            "prompt_tokens": [8000, 8000],
                                            "cached_tokens": [7900, 7900],
+                                           "cached_share": [0.9875, 0.9875],
                                            "ttft_ms": [40, 42], "pp_tps": [200, 190]}]})
     assert "legacy pre-P3 run" in legacy
     assert "cold (fresh nonce per pass" not in legacy
@@ -111,7 +114,12 @@ def test_legacy_no_nonce_config_is_not_labelled_cold_per_pass():
     explicit = render_markdown({"corpus_version": "1",
                                 "config": {"unique_nonce": False,
                                            "prefill_cacheable": False},
-                                "prefill": []})
+                                "prefill": [{"target_depth": 8000,
+                                             "prompt_tokens": [8000, 8000],
+                                             "cached_tokens": [0, 0],
+                                             "cached_share": [0.0, 0.0],
+                                             "ttft_ms": [400, 420],
+                                             "pp_tps": [20, 19]}]})
     assert "cold (fresh nonce per pass" in explicit
     assert "legacy pre-P3 run" not in explicit
 
@@ -136,8 +144,23 @@ def test_legacy_without_unique_nonce_field_is_not_labelled_cold():
     """A legacy envelope with an empty config cannot prove cold prefill."""
     from betterbench.report import render_markdown
     legacy = render_markdown({"corpus_version": "1", "config": {}, "prefill": []})
-    assert "legacy pre-P3 run" in legacy
+    assert "unproven (legacy envelope, no field)" in legacy
     assert "cold (fresh nonce per pass" not in legacy
+
+
+def test_pre_p3_unique_nonce_run_was_cold_not_legacy():
+    """Before P3, unique_nonce=True already sent a fresh nonce per prefill
+    pass; those runs are cold, not legacy."""
+    from betterbench.report import render_markdown
+    md = render_markdown({"corpus_version": "1",
+                          "config": {"unique_nonce": True},
+                          "prefill": [{"target_depth": 8000,
+                                       "prompt_tokens": [8000],
+                                       "cached_tokens": [0],
+                                       "cached_share": [0.0],
+                                       "ttft_ms": [400], "pp_tps": [20]}]})
+    assert "cold (fresh nonce per pass" in md
+    assert "legacy pre-P3 run" not in md
 
 
 def test_html_prefill_caption_and_chip_follow_cacheable_state():
@@ -159,3 +182,37 @@ def test_html_prefill_caption_and_chip_follow_cacheable_state():
                      {"prefill_cacheable": True, "unique_nonce": True}, {})
     assert "prefill: warm (deliberately cacheable)" in header
     assert "corpus prefix cache: cold (nonce)" in header
+
+
+def test_legacy_equal_length_lists_do_not_prove_alignment():
+    """Equal length of independently filtered lists is not per-run alignment;
+    legacy rows without cached_share leave the share unknown."""
+    from betterbench.report import prefill_rows
+    rows = prefill_rows({"prefill": [{"target_depth": 8000,
+                                      "prompt_tokens": [8000, 8000],
+                                      "cached_tokens": [7900],
+                                      "ttft_ms": [40, 41], "pp_tps": [200, 200]}]})
+    assert rows[0]["cached_share_med"] is None
+
+
+def test_legacy_cache_warning_does_not_claim_fresh_nonce():
+    from betterbench.report import render_markdown
+    legacy = render_markdown({"corpus_version": "1",
+                              "config": {"unique_nonce": False},
+                              "prefill": [{"target_depth": 8000,
+                                           "prompt_tokens": [8000],
+                                           "cached_tokens": [7900],
+                                           "cached_share": [0.9875],
+                                           "ttft_ms": [40], "pp_tps": [200]}]})
+    assert "may have sent byte-identical prompts" in legacy
+    assert "Each pass should already carry a fresh nonce" not in legacy
+
+
+def test_sampling_header_exposes_per_prompt_temperature_overrides():
+    from betterbench.report import render_markdown
+    md = render_markdown({"corpus_version": "1",
+                          "config": {"unique_nonce": True, "temperature": 0.6},
+                          "single_stream": {"conv": [{"ok": True, "temperature": 0.6}],
+                                            "struct": [{"ok": True, "temperature": 0.0}]}})
+    assert "per-prompt temperature overrides" in md
+    assert "0.0" in md

@@ -43,6 +43,7 @@ class Prompt:
     output_len_bucket: str     # short | medium | long
     max_tokens: int
     messages: list[dict]
+    temperature: float | None = None   # per-prompt override (e.g. basalt-bench fixtures)
 
     @classmethod
     def from_obj(cls, o: dict) -> "Prompt":
@@ -53,6 +54,7 @@ class Prompt:
             output_len_bucket=o.get("output_len_bucket", "medium"),
             max_tokens=int(o.get("max_tokens", 512)),
             messages=o["messages"],
+            temperature=float(o["temperature"]) if o.get("temperature") is not None else None,
         )
 
 

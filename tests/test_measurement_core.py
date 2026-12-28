@@ -76,7 +76,8 @@ def _rec(comp: int, wall_ms: float, **kw) -> dict:
 def test_category_row_token_weighted_not_median_of_rates():
     recs = [_rec(100, 5000.0), _rec(900, 1000.0)]   # 20 tok/s and 900 tok/s
     row = single_rows({"single_stream": {"code": recs}})[0]
-    assert row["decode_weighted"] == pytest.approx(1000.0 / 6.0)
+    # (99 + 899) decode tokens over 6 s: same (tokens-1) definition as per-run.
+    assert row["decode_weighted"] == pytest.approx(998.0 / 6.0)
     assert row["decode_med"] != pytest.approx(row["decode_weighted"])
 
 
@@ -286,3 +287,238 @@ def test_unknown_token_source_makes_tokenization_unknown():
     m = build_measurement(results)
     assert m["tokenization"] == "unknown"
     assert m["token_source_runs"] == {"server_usage": 1, "unknown": 1}
+
+
+def test_corpus_temperature_override_reaches_stream_chat(monkeypatch):
+    """basalt-bench-compatible fixtures need per-prompt temperature (0.6 for
+    conv/prose, 0.0 for struct) even when the run config has one temperature."""
+    import asyncio
+    from betterbench import runner
+    from betterbench.client import RunResult
+    from betterbench.config import Config
+    from betterbench.corpus import Prompt
+
+    seen = []
+
+    async def fake(endpoint, model, msgs, **kw):
+        seen.append((kw["max_tokens"], kw["temperature"]))
+        r = RunResult(ok=True, category="x", prompt_id="p", ttft_ms=1.0,
+                      prompt_tokens=10, completion_tokens=1)
+        r.token_source = "server_usage"
+        return r
+
+    monkeypatch.setattr(runner, "stream_chat", fake)
+    prompts = [
+        Prompt("c", "conv", "short", "medium", 1200, [{"role": "user", "content": "a"}], 0.6),
+        Prompt("s", "struct", "short", "long", 8192, [{"role": "user", "content": "b"}], 0.0),
+        Prompt("d", "default", "short", "short", 64, [{"role": "user", "content": "c"}]),
+    ]
+    asyncio.run(runner._one("http://x/v1", "m", prompts[0], Config(temperature=0.7),
+                            __import__("random").Random()))
+    asyncio.run(runner._one("http://x/v1", "m", prompts[1], Config(temperature=0.7),
+                            __import__("random").Random()))
+    asyncio.run(runner._one("http://x/v1", "m", prompts[2], Config(temperature=0.7),
+                            __import__("random").Random()))
+    assert seen == [(1200, 0.6), (8192, 0.0), (64, 0.7)]
+
+
+def test_legacy_sweep_rows_without_token_sources_count_as_unknown():
+    """Measured legacy rows without provenance must not disappear from the
+    measurement block; they make the headline unknown."""
+    results = {"single_stream": {"chat": [{"ok": True, "token_source": "server_usage"}]},
+               "prefill": [{"target_depth": 8000, "prompt_tokens": [8000, 8000],
+                            "pp_tps": [20, 20]}]}
+    m = build_measurement(results)
+    # Runs, not rows: two legacy prefill runs are two unknown runs.
+    assert m["token_source_runs"].get("unknown") == 2
+    assert m["tokenization"] == "unknown"
+
+
+def test_legacy_concurrency_counts_ok_runs_and_ignores_empty_levels():
+    results = {"concurrency": [{"level": 1, "ok": 48},
+                               {"level": 2, "ok": 0}]}
+    m = build_measurement(results)
+    assert m["token_source_runs"].get("unknown") == 48
+    assert m["tokenization"] == "unknown"
+
+
+def test_fallback_runs_keep_chunk_tokens_in_weighted_decode():
+    """local_fallback runs have no server completion_tokens; their chunk count
+    is the token evidence and must stay in the token-weighted aggregate."""
+    from betterbench.report import _category_row
+    recs = [
+        {"ok": True, "token_source": "local_fallback", "n_chunks": 100,
+         "completion_tokens": None, "decode_wall_ms": 1000.0, "ttft_ms": 10.0},
+        {"ok": True, "token_source": "server_usage", "completion_tokens": 100,
+         "decode_wall_ms": 1000.0, "ttft_ms": 10.0},
+    ]
+    row = _category_row("chat", recs)
+    # Same definition as per-run decode ((tokens-1)/wall): (99+99)/2 s = 99.0.
+    assert row["decode_weighted"] == 99.0, row["decode_weighted"]
+
+
+def test_paired_ab_uses_per_prompt_temperature(monkeypatch):
+    """The A/B path must honour Prompt.temperature like _one() does."""
+    import asyncio
+    from betterbench import runner
+    from betterbench.client import RunResult
+    from betterbench.config import Config
+    from betterbench.corpus import Prompt
+
+    seen = []
+
+    async def fake(endpoint, model, msgs, **kw):
+        seen.append(kw["temperature"])
+        r = RunResult(ok=True, category="x", prompt_id="p", ttft_ms=1.0,
+                      prompt_tokens=10, completion_tokens=10,
+                      decode_tps=10.0)
+        r.token_source = "server_usage"
+        return r
+
+    monkeypatch.setattr(runner, "stream_chat", fake)
+    corpus = {"conv": [Prompt("c", "conv", "short", "medium", 1200,
+                              [{"role": "user", "content": "a"}], 0.6)],
+              "struct": [Prompt("s", "struct", "short", "long", 8192,
+                                [{"role": "user", "content": "b"}], 0.0)]}
+    asyncio.run(runner.paired_ab("http://a/v1", "http://b/v1", "m", corpus,
+                                 Config(temperature=0.7), log=lambda *a: None))
+    assert seen == [0.6, 0.6, 0.0, 0.0] or set(seen) == {0.0, 0.6}, seen
+
+
+def test_schema2_requires_measurement_even_without_single_stream():
+    from betterbench.schema_check import validate_results
+    base = {"schema": 2, "betterbench_version": "26.12.2.2",
+            "corpus_version": "1.0", "config": {},
+            "env": {"endpoint": "http://x/v1", "model": "m",
+                    "timestamp": "2026-12-28T00:00:00Z",
+                    "host": "h", "hardware_source": "client_local",
+                    "revision": "a" * 40, "corpus_hash": "b" * 64}}
+    prefill_only = {**base, "prefill": [{"target_depth": 2000}]}
+    assert any("measurement block missing" in x for x in validate_results(prefill_only))
+    with_m = {**prefill_only, "measurement": {"timing": "client_http_stream",
+              "tokenization": "server_usage", "token_source_runs": {"server_usage": 1},
+              "comparability_caveat": "caveat"}}
+    assert validate_results(with_m) == []
+    legacy = {"schema": 1, "corpus_version": "1.0", "prefill": [{"target_depth": 2000}]}
+    assert not any("measurement block missing" in x for x in validate_results(legacy))
+
+
+def test_run_result_records_per_prompt_temperature(monkeypatch):
+    import asyncio
+    from betterbench import runner
+    from betterbench.client import RunResult
+    from betterbench.config import Config
+    from betterbench.corpus import Prompt
+
+    async def fake(endpoint, model, msgs, **kw):
+        return RunResult(ok=True, category="struct", prompt_id="s",
+                         ttft_ms=1.0, prompt_tokens=10, completion_tokens=1)
+
+    monkeypatch.setattr(runner, "stream_chat", fake)
+    p = Prompt("s", "struct", "short", "long", 8192,
+               [{"role": "user", "content": "b"}], 0.0)
+    r = asyncio.run(runner._one("http://x/v1", "m", p, Config(temperature=0.6),
+                                __import__("random").Random()))
+    assert r.temperature == 0.0
+
+
+def test_weighted_decode_eligibility_matches_per_run_definition():
+    """A one-token run has no per-run decode rate; it must not enter the
+    token-weighted aggregate either."""
+    from betterbench.report import _category_row
+    recs = [
+        {"ok": True, "token_source": "server_usage", "completion_tokens": 1,
+         "decode_wall_ms": 1000.0, "ttft_ms": 10.0},
+        {"ok": True, "token_source": "server_usage", "completion_tokens": 101,
+         "decode_wall_ms": 1000.0, "ttft_ms": 10.0},
+    ]
+    row = _category_row("chat", recs)
+    assert row["decode_weighted"] == 100.0, row["decode_weighted"]
+
+
+def test_cache_and_ab_provenance_are_counted():
+    legacy_cache = {"cache": {"sessions": [{"turns": [
+        {"prompt_tokens": 100}, {"prompt_tokens": 120}]}]}}
+    m = build_measurement(legacy_cache)
+    assert m["token_source_runs"].get("unknown") == 2
+    assert m["tokenization"] == "unknown"
+    known_cache = {"cache": {"sessions": [{"turns": [
+        {"prompt_tokens": 100, "token_source": "server_usage"}]}]}}
+    m2 = build_measurement(known_cache)
+    assert m2["token_source_runs"] == {"server_usage": 1}
+    assert m2["tokenization"] == "server_usage"
+    legacy_ab = {"pairs": 3}
+    assert build_measurement(legacy_ab)["token_source_runs"].get("unknown") == 6
+    known_ab = {"pairs": 2, "token_sources": ["server_usage", "local_fallback"]}
+    m3 = build_measurement(known_ab)
+    assert m3["token_source_runs"] == {"server_usage": 1, "local_fallback": 1}
+    assert m3["tokenization"] == "mixed"
+
+
+def test_zero_token_usage_record_uses_chunk_count_like_client():
+    """client.py computes per-run decode from `completion_tokens or n_chunks`;
+    a server_usage record with 0 tokens but chunks must enter the weighted
+    aggregate with that same definition."""
+    from betterbench.report import _category_row
+    recs = [{"ok": True, "token_source": "server_usage", "completion_tokens": 0,
+             "n_chunks": 101, "decode_wall_ms": 1000.0, "ttft_ms": 10.0}]
+    row = _category_row("chat", recs)
+    assert row["decode_weighted"] == 100.0, row["decode_weighted"]
+
+
+def test_git_revision_marks_dirty_tree():
+    import subprocess
+    from betterbench import env as env_mod
+    real_run = subprocess.run
+
+    def fake(cmd, **kw):
+        class R: pass
+        r = R(); r.stdout = ""
+        if "rev-parse" in cmd:
+            r.stdout = "a" * 40 + "\n"
+        elif "status" in cmd:
+            r.stdout = " M betterbench/report.py\n"
+        return r
+
+    env_mod.subprocess.run = fake
+    try:
+        assert env_mod.git_revision() == "a" * 40 + "-dirty"
+    finally:
+        env_mod.subprocess.run = real_run
+
+
+def test_cache_turns_without_prompt_tokens_still_count_unknown():
+    legacy = {"cache": {"sessions": [{"turns": [{"prompt_tokens": None},
+                                                {"token_source": "server_usage"}]}]}}
+    m = build_measurement(legacy)
+    assert m["token_source_runs"].get("unknown") == 1
+    assert m["token_source_runs"].get("server_usage") == 1
+    assert m["tokenization"] == "unknown"
+
+
+def test_paired_ab_provenance_counts_only_counted_pairs(monkeypatch):
+    """Warmup and unpaired calls are not measurement runs: with warmup they
+    must not inflate token_sources/temperatures beyond 2 per counted pair."""
+    import asyncio
+    from betterbench import runner
+    from betterbench.client import RunResult
+    from betterbench.config import Config
+    from betterbench.corpus import Prompt
+
+    async def fake(endpoint, model, msgs, **kw):
+        r = RunResult(ok=True, category="x", prompt_id="p", ttft_ms=1.0,
+                      prompt_tokens=10, completion_tokens=10, decode_tps=10.0,
+                      update_gaps_ms=[10.0])
+        r.token_source = "server_usage"
+        return r
+
+    monkeypatch.setattr(runner, "stream_chat", fake)
+    corpus = {"conv": [Prompt("c", "conv", "short", "medium", 1200,
+                              [{"role": "user", "content": "a"}], 0.6)]}
+    ab = asyncio.run(runner.paired_ab("http://a/v1", "http://b/v1", "m", corpus,
+                                      Config(temperature=0.7, warmup=2,
+                                             ab_max_pairs=1, ab_min_pairs=1),
+                                      log=lambda *a: None))
+    assert ab["pairs"] == 1
+    assert ab["token_sources"] == ["server_usage", "server_usage"]
+    assert ab["temperatures"] == [0.6, 0.6]
