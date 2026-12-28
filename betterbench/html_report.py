@@ -18,9 +18,9 @@ from datetime import datetime
 from . import __version__
 from .report import (DEFAULT_PHASES, PHASE_SECTIONS, cache_hits, cache_rows,
                      combined_score, concurrency_rows, has_reasoning_evidence,
-                     phases_present, prefill_rows, reasoning_rows,
-                     report_is_batched, sample_gate, single_rows,
-                     truncation_summary)
+                     phases_present, prefill_rows, provenance_warnings,
+                     reasoning_rows, report_is_batched, sample_gate,
+                     single_rows, truncation_summary)
 
 
 def _num(x):
@@ -647,6 +647,15 @@ def _footer(results, env, cfg) -> str:
             f"v{_esc(results.get('corpus_version', '?'))} run."]
     if ch:
         bits.append(f"Corpus hash <code>{_esc(ch)}</code>.")
+    if env.get("revision"):
+        bits.append(f"Code revision <code>{_esc(env['revision'][:12])}</code>.")
+    m = results.get("measurement")
+    if m:
+        bits.append(f"Timing <code>{_esc(str(m.get('timing', '?')))}</code>, "
+                    f"tokenization <code>{_esc(str(m.get('tokenization', '?')))}</code> "
+                    f"— {_esc(str(m.get('comparability_caveat', '')))}")
+    for w in provenance_warnings(results):
+        bits.append(f"<strong>Provenance warning:</strong> {_esc(w)}.")
     if w:
         bits.append(f"Combined-score weights — {_esc(w)}.")
     bits.append("Results are only comparable within a corpus version.")

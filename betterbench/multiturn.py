@@ -68,8 +68,11 @@ async def run_session(endpoint: str, model: str, asks: list[dict],
     rejection, any other request error, or the last turn."""
     msgs: list[dict] = []
     out: list[RunResult] = []
-    extra = ({"reasoning_effort": cfg.reasoning_effort}
-             if cfg.reasoning_effort is not None else None)
+    extra: dict = {}
+    if cfg.reasoning_effort is not None:
+        extra["reasoning_effort"] = cfg.reasoning_effort
+    extra.update(cfg.extra_body() or {})
+    extra = extra or None
     for k, ask in enumerate(asks):
         msgs = msgs + [ask]
         # Greedy like the prefill sweep: the turn measures replayed-prefix

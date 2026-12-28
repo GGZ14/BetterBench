@@ -51,6 +51,16 @@ from typing import Any
 CHUNK_TOKEN_TOL = 0.02
 CHUNK_TOKEN_SLACK = 2
 
+# Explicit abort signals are not normal completions. BetterBench 0.6.0 counted
+# streams with partial content plus finish_reason abort/server_interrupted as
+# ok=True; fail closed so partial/aborted output cannot enter an aggregate.
+ABORT_FINISH_REASONS = {
+    "abort": "aborted_finish",
+    "server_interrupted": "server_interrupted_finish",
+}
+EXACT_REASONING_SOURCE = "usage.completion_tokens_details.reasoning_tokens"
+
+
 # SSE messages closer together than this arrived in the same delivery. A gap
 # this small would be 1,000+ tok/s on one stream, which no decoder sustains;
 # what it actually measures is the client parsing a burst of messages that came
@@ -198,6 +208,12 @@ class RunResult:
     tokens_per_update: float | None = None              # completion_tokens / n_deliveries
     chunking: str = "unknown"                           # per_token | batched | unknown
     decode_tps: float | None = None
+    decode_wall_ms: float | None = None     # first-to-last chunk wall, measured
+    # Where the completion token count came from: "server_usage" (the stream's
+    # usage.completion_tokens) or "local_fallback" (chunk count standing in
+    # because the server sent no usage). Recorded per run so an aggregate can
+    # say which runs rest on a guess.
+    token_source: str | None = None
     total_tps: float | None = None
     pp_tps: float | None = None                          # prompt-processing (prefill) t/s
     prompt_tokens: int | None = None
@@ -219,6 +235,12 @@ class RunResult:
     answer_chunks: int | None = None
     reasoning_tokens_est: int | None = None
     answer_tokens_est: int | None = None
+    # Exact server-reported split when usage.completion_tokens_details carries
+    # a valid reasoning_tokens count; independent of the character-proportion
+    # `_est` fields, which stay unchanged for existing report readers.
+    reasoning_tokens: int | None = None
+    answer_tokens: int | None = None
+    reasoning_tokens_source: str | None = None
     truncated_in_reasoning: bool = False
     wall_ms: float | None = None
     error: str | None = None
@@ -318,7 +340,17 @@ def _finalize(res: RunResult, tl: _Timeline, t0: float, t_end: float,
     if res.n_chunks == 0:
         res.error = res.error or "no content chunks received"
         return res
+    if res.finish_reason in ABORT_FINISH_REASONS:
+        res.ok = False
+        res.error = (
+            f"non-normal finish_reason={res.finish_reason} "
+            f"({ABORT_FINISH_REASONS[res.finish_reason]})"
+        )
+        return res
 
+    res.token_source = ("server_usage"
+                        if isinstance(res.completion_tokens, int)
+                        else "local_fallback")
     res.ttft_ms = (chunk_times[0] - t0) * 1000.0
     # Prompt-processing throughput: prompt tokens / TTFT. TTFT includes a small
     # first-token decode + network term, negligible for large prompts; this is
@@ -338,8 +370,22 @@ def _finalize(res: RunResult, tl: _Timeline, t0: float, t_end: float,
                                                             n_deliveries)
     res.chunk_token_mismatch = (res.chunking == "batched")   # kept for old readers
     _resolve_split(res, tl, t0, comp)
+    details = usage.get("completion_tokens_details") if usage else None
+    if isinstance(details, dict):
+        rt = details.get("reasoning_tokens")
+        comp_tok = res.completion_tokens
+        if (
+            isinstance(rt, int) and not isinstance(rt, bool)
+            and isinstance(comp_tok, int) and not isinstance(comp_tok, bool)
+            and 0 <= rt <= comp_tok
+        ):
+            res.reasoning_tokens = rt
+            res.answer_tokens = comp_tok - rt
+            res.reasoning_tokens_source = EXACT_REASONING_SOURCE
 
     decode_wall = chunk_times[-1] - chunk_times[0]
+    if decode_wall > 0:
+        res.decode_wall_ms = decode_wall * 1000.0
     if decode_wall > 0 and comp > 1:
         res.decode_tps = (comp - 1) / decode_wall     # first token belongs to TTFT
     total_wall = t_end - t0
@@ -431,6 +477,24 @@ def stream_chat_sync(base_url: str, model: str, messages: list[dict], *,
                 obj = json.loads(data)
             except json.JSONDecodeError:
                 continue
+            if obj.get("error") is not None:
+                err = obj["error"]
+                if isinstance(err, dict):
+                    etype = err.get("type")
+                    emsg = err.get("message")
+                    if isinstance(etype, str) and isinstance(emsg, str):
+                        detail = f"{etype}: {emsg}"
+                    else:
+                        detail = json.dumps(err, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                elif isinstance(err, str):
+                    detail = err
+                else:
+                    detail = json.dumps(err, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                res.ok = False
+                res.error = f"SSE error event: {detail}"
+                res.wall_ms = (time.perf_counter() - t0) * 1000.0
+                res.n_chunks = len(tl.times)
+                return res
             if obj.get("usage"):
                 usage = obj["usage"]
             choices = obj.get("choices") or []
@@ -537,3 +601,40 @@ def ping(base_url: str, timeout: float = 3.0, api_key: str | None = None) -> boo
         return ok
     except Exception:
         return False
+
+
+def _get_status(url: str, timeout: float,
+                api_key: str | None) -> int | None:
+    """GET one URL, return the HTTP status or None if unreachable."""
+    u = urllib.parse.urlparse(url)
+    ConnCls = (http.client.HTTPSConnection if u.scheme == "https"
+               else http.client.HTTPConnection)
+    try:
+        conn = ConnCls(u.hostname, u.port or (443 if u.scheme == "https" else 80),
+                       timeout=timeout)
+        conn.request("GET", u.path + (("?" + u.query) if u.query else ""),
+                     headers=_json_headers(api_key))
+        status = conn.getresponse().status
+        conn.close()
+        return status
+    except Exception:
+        return None
+
+
+def probe_endpoint(base_url: str, timeout: float = 5.0,
+                   api_key: str | None = None) -> dict:
+    """Liveness pre-flight that does not abort on a missing /models.
+
+    Order: GET {base}/models (the OpenAI-compatible route), then — because a
+    gateway may 401/404/405 that route while the server itself is healthy —
+    GET {origin}/health at the scheme://host:port root, NOT under the base
+    path. `alive` is True when either answers 200; a False here is a warning,
+    never a hard stop: the measured request is the ground truth.
+    """
+    base = base_url.rstrip("/")
+    models = _get_status(base + "/models", timeout, api_key)
+    u = urllib.parse.urlparse(base)
+    origin = f"{u.scheme}://{u.netloc}"
+    health = _get_status(origin + "/health", timeout, api_key)
+    return {"models": models, "health": health,
+            "alive": models == 200 or health == 200}

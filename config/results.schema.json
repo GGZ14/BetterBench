@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/GGZ14/BetterBench/config/results.schema.json",
+  "title": "BetterBench results.json envelope",
+  "description": "Structural contract for results.json and ab.json. Dependency-free enforcement lives in betterbench/schema_check.py; this file is the human- and tool-readable specification. Extra keys are allowed (forward compatibility); the checks below are the ones that decide whether a file can be archived or compared.",
+  "type": "object",
+  "required": ["schema", "betterbench_version", "corpus_version", "config", "env"],
+  "properties": {
+    "schema": {
+      "description": "Results schema generation. 1 = pre-deliveries, 2 = update_gaps_ms era. New additive fields do not bump it.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "betterbench_version": { "type": "string", "minLength": 1 },
+    "corpus_version": { "type": "string", "minLength": 1 },
+    "config": { "type": "object" },
+    "env": {
+      "type": "object",
+      "required": ["timestamp", "host", "endpoint", "model"],
+      "properties": {
+        "timestamp": { "type": "string" },
+        "host": { "type": "string" },
+        "endpoint": { "type": "string" },
+        "model": { "type": "string" },
+        "hardware_source": {
+          "description": "Who the hardware facts describe. 'client_local' = the machine BetterBench ran on, never the server. Missing value is a warning, not a guess.",
+          "type": ["string", "null"]
+        },
+        "revision": {
+          "description": "Git commit of the code that produced the run. null is allowed but must be warned about in the report.",
+          "type": ["string", "null"]
+        },
+        "corpus_hash": {
+          "description": "Full 64-hex SHA-256 over the corpus content actually used. Short digests are legacy (schema 1) and warn.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "max_model_len": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "measurement": {
+      "description": "Mandatory from schema 2 onward on fresh runs: what was timed and what the numbers are comparable to. Old envelopes may lack it; renderers must degrade, not crash.",
+      "type": "object",
+      "required": ["timing", "tokenization", "comparability_caveat"],
+      "properties": {
+        "timing": {
+          "const": "client_http_stream",
+          "description": "Wall clock measured client-side around the HTTP stream; not server-internal timing."
+        },
+        "tokenization": {
+          "enum": ["server_usage", "server_tokenize", "local_fallback",
+                   "mixed", "unknown"]
+        },
+        "token_source_runs": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "comparability_caveat": { "type": "string", "minLength": 1 }
+      }
+    },
+    "single_stream": {
+      "type": "object",
+      "additionalProperties": { "type": "array" }
+    },
+    "concurrency": { "type": "array" },
+    "prefill": { "type": "array" },
+    "cache": { "type": "object" },
+    "sample_gate": { "type": "object" }
+  }
+}

@@ -9,13 +9,15 @@ import sys
 from pathlib import Path
 
 from . import CORPUS_VERSION, RESULTS_SCHEMA, __version__
-from .client import get_model_context
+from .client import get_model_context, probe_endpoint
 from .config import REASONING_EFFORTS, Config
 from .corpus import load_corpus
-from .env import content_hash, fingerprint
+from .env import corpus_content_hash, fingerprint
 from .metrics import paired_compare
 from .html_report import render_html
-from .report import render_ab_markdown, render_markdown, sample_gate
+from .report import (build_measurement, render_ab_markdown, render_markdown,
+                     sample_gate)
+from .schema_check import validate_results
 from .runner import concurrency_sweep, paired_ab, prefill_sweep, single_stream
 from .multiturn import cache_sweep
 from .runs import allocate_run_dir, betterbench_home, RUNS_SUBDIR
@@ -46,6 +48,17 @@ def _non_negative_int(value: str) -> int:
         raise argparse.ArgumentTypeError(
             f"expected a whole number of 0 or more, got {value!r}")
     return int(value)
+
+
+def _json_object(value: str) -> dict:
+    try:
+        obj = json.loads(value)
+    except json.JSONDecodeError as e:
+        raise argparse.ArgumentTypeError(f"expected a JSON object, got {value!r}: {e}")
+    if not isinstance(obj, dict):
+        raise argparse.ArgumentTypeError(
+            f"expected a JSON object, got {type(obj).__name__}")
+    return obj
 
 
 def _load(cfg_path, overrides: dict) -> Config:
@@ -165,6 +178,8 @@ def cmd_run(args):
         "cache_seed_tokens": args.cache_seed_tokens,
         "cache_reply_max_tokens": args.cache_reply_tokens,
         "concurrency_multiturn": args.concurrency_multiturn or None,
+        "unique_nonce": args.unique_nonce,
+        "chat_template_kwargs": args.chat_template_kwargs,
         **_phase_overrides(args),
     })
     phases = [name for name, field in PHASES.items() if getattr(cfg, field)]
@@ -206,8 +221,17 @@ def cmd_run(args):
                            {"categories": list(corpus.keys()),
                             "notes": dict(args.note or [])}),
     }
-    results["env"]["corpus_hash"] = content_hash(
-        {c: [p.id for p in ps] for c, ps in corpus.items()})
+    results["env"]["corpus_hash"] = corpus_content_hash(corpus)
+    # Which sources the prompts actually came from: the loaded corpus
+    # categories, plus the synthetic generators a phase would have used. The
+    # hash covers the corpus content; synthetic bodies are generated at run
+    # time (nonce/depth dependent) and are named here instead.
+    sources = [f"corpus:{c}" for c in corpus]
+    if cfg.run_prefill:
+        sources.append("synthetic:prefill")
+    if cfg.run_cache or (cfg.run_concurrency and cfg.concurrency_multiturn):
+        sources.append("synthetic:multiturn")
+    results["env"]["corpus_sources"] = sources
 
     # Resolve the model's context window: explicit override, else auto-detect.
     # Used to skip prefill depths and multi-turn cache seeds that wouldn't fit
@@ -236,6 +260,14 @@ def cmd_run(args):
     out = _resolve_out(args.out, args.model, args.name, "results.json")
     print(f"output: {out}")
 
+    # Pre-flight liveness: /models first, origin /health as fallback, so a
+    # server behind a gateway that 401s /models is not declared dead. A miss
+    # is a warning, never a hard stop — the measured request is the truth.
+    probe = probe_endpoint(args.endpoint, api_key=api_key)
+    if not probe["alive"]:
+        print(f"warning: pre-flight found no 200 on /models ({probe['models']}) "
+              f"or /health ({probe['health']}) — continuing anyway")
+
     # Nothing of ours on the wire from here on: the next request timed is the
     # one being measured.
     update.settle()
@@ -261,6 +293,10 @@ def cmd_run(args):
     # Persist which percentiles are under-sampled, so the report's footnote is
     # a recorded fact rather than a claim recomputed at render time.
     results["sample_gate"] = sample_gate(results)
+    # Measurement provenance: what was timed and what the numbers compare to.
+    results["measurement"] = build_measurement(results)
+    for issue in validate_results(results):
+        print(f"warning: schema — {issue}")
 
     _atomic_write(out, json.dumps(results, indent=2))
     print(f"\nwrote {out}")
@@ -291,6 +327,8 @@ def cmd_ab(args):
         "greedy": True if not args.sampled else None,   # A/B defaults to greedy
         "reasoning_effort": args.reasoning_effort,
         "target_mde_pct": args.mde, "ab_max_pairs": args.max_pairs, "seed": args.seed,
+        "unique_nonce": args.unique_nonce,
+        "chat_template_kwargs": args.chat_template_kwargs,
     })
     corpus = load_corpus(args.corpus, args.categories)
     # An A/B result that doesn't record which box, which GPU or which day it ran
@@ -310,6 +348,10 @@ def cmd_ab(args):
     ab = {"schema": RESULTS_SCHEMA, "betterbench_version": __version__,
           "corpus_version": CORPUS_VERSION, "config": cfg.as_dict(),
           "env": env, **ab}
+    ab["env"]["corpus_hash"] = corpus_content_hash(corpus)
+    ab["measurement"] = build_measurement(ab)
+    for issue in validate_results(ab):
+        print(f"warning: schema — {issue}")
     _atomic_write(out, json.dumps(ab, indent=2))
     print(f"wrote {out}")
     print(render_ab_markdown(ab))
@@ -377,6 +419,15 @@ def main(argv=None):
                         f"(default {Config().warmup}; {QUICK_WARMUP} under --quick)")
     r.add_argument("--seed", type=int)
     r.add_argument("--greedy", action="store_true", help="temperature=0 (reproducibility)")
+    nonce = r.add_mutually_exclusive_group()
+    nonce.add_argument("--unique-nonce", dest="unique_nonce", action="store_true",
+                       default=None,
+                       help="prepend a unique nonce per request (cold prefix cache)")
+    nonce.add_argument("--no-unique-nonce", dest="unique_nonce", action="store_false",
+                       default=None,
+                       help="keep the exact prompt text without a nonce (e.g. shared reference fixture)")
+    r.add_argument("--chat-template-kwargs", type=_json_object, metavar="JSON",
+                   help='JSON object merged into the request body as chat_template_kwargs, e.g. \'{"enable_thinking": false}\' (overrides config file)')
     # Phase selection. Naming any phase runs only the phases named, so
     # `--prefill` is the whole command for "just re-measure prompt processing".
     phase = r.add_argument_group(
@@ -449,6 +500,15 @@ def main(argv=None):
     ab.add_argument("--max-pairs", type=int, default=200)
     ab.add_argument("--seed", type=int)
     ab.add_argument("--sampled", action="store_true", help="keep sampling (default greedy)")
+    ab_nonce = ab.add_mutually_exclusive_group()
+    ab_nonce.add_argument("--unique-nonce", dest="unique_nonce", action="store_true",
+                          default=None,
+                          help="prepend a unique nonce per request (cold prefix cache)")
+    ab_nonce.add_argument("--no-unique-nonce", dest="unique_nonce", action="store_false",
+                          default=None,
+                          help="keep the exact prompt text without a nonce (e.g. shared reference fixture)")
+    ab.add_argument("--chat-template-kwargs", type=_json_object, metavar="JSON",
+                    help='JSON object merged into the request body as chat_template_kwargs (overrides config file)')
     ab.add_argument("--api-key-a", default=None,
                     help="'Authorization: Bearer KEY' for endpoint A "
                          "(or $BETTERBENCH_API_KEY)")

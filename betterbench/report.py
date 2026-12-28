@@ -95,8 +95,16 @@ def _category_row(cat: str, recs: list[dict]) -> dict:
     ttft_d = summarize(ttft)
     dtps_d = summarize(dtps)
     gap_d = summarize(gaps)
-    n_ok = len([r for r in recs if r.get("ok")])
+    ok = [r for r in recs if r.get("ok")]
+    n_ok = len(ok)
     tot_chunks = int(np.sum(chunks)) if chunks else 0
+    # Token-weighted decode aggregate: sum(completion_tokens)/sum(decode_wall)
+    # over the runs that recorded both. Median-of-per-run-rates answers a
+    # different question (typical run); this one answers "tokens per decode
+    # second across the category" and is the headline the review asked for.
+    w_tok = sum((r.get("completion_tokens") or 0) for r in ok
+                if r.get("decode_wall_ms"))
+    w_wall = sum(r["decode_wall_ms"] for r in ok if r.get("decode_wall_ms")) / 1000.0
     row = {
         # Sample counts behind each tail, so the reader (and the gate) can see
         # what a percentile actually rests on.
@@ -114,6 +122,7 @@ def _category_row(cat: str, recs: list[dict]) -> dict:
         "batched_runs": batched,
         "batched": batched > 0,
         "decode_med": dtps_d.median, "decode_iqr": dtps_d.iqr, "decode_cv": dtps_d.cv,
+        "decode_weighted": (w_tok / w_wall) if w_wall > 0 else None,
     }
     # Per-token ITL exists only when the server delivers one token per update.
     # When several tokens land in one update they arrived together, so there is
@@ -246,6 +255,9 @@ def concurrency_rows(results: dict) -> list[dict]:
         rows.append({
             "level": s["level"], "ok": s["ok"], "requests": s["requests"],
             "aggregate_tps": s["aggregate_tps"],
+            "end_to_end_tps": s.get("end_to_end_tps", s["aggregate_tps"]),
+            "aggregate_decode_tps": s.get("aggregate_decode_tps"),
+            "decode_wall_s": s.get("decode_wall_s"),
             "ttft_p50": td.median, "ttft_p99": td.p99, "decode_med": dd.median,
             "ttft_n": td.n,
             "ttft_p99_ok": enough_samples_for_percentile(td.n, 99),
@@ -359,6 +371,53 @@ def cache_hits(results: dict) -> int:
     return n
 
 
+def build_measurement(results: dict) -> dict:
+    """The mandatory measurement block (review R5/R6): what was timed, where
+    token counts came from, and what that makes the numbers comparable to.
+    Written into results.json by the CLI; renderers read it, never recompute."""
+    counts: dict[str, int] = {}
+    for recs in results.get("single_stream", {}).values():
+        for r in recs:
+            if r.get("ok"):
+                ts = r.get("token_source") or "unknown"
+                counts[ts] = counts.get(ts, 0) + 1
+    if not counts:
+        tokenization = "unknown"
+    elif set(counts) == {"server_usage"}:
+        tokenization = "server_usage"
+    elif set(counts) == {"local_fallback"}:
+        tokenization = "local_fallback"
+    elif set(counts) <= {"server_usage", "local_fallback"}:
+        tokenization = "mixed"
+    else:
+        tokenization = "mixed"
+    return {
+        "timing": "client_http_stream",
+        "tokenization": tokenization,
+        "token_source_runs": counts,
+        "comparability_caveat": (
+            "Timings are client-side wall clock around the HTTP stream (network "
+            "and client parsing included); token counts come from the server's "
+            "usage block unless a run fell back to chunk counting. Rates are "
+            "not comparable across runs with different token_source mixes, "
+            "chunking modes, or prefix-cache states."),
+    }
+
+
+def provenance_warnings(results: dict) -> list[str]:
+    """Missing provenance, said out loud instead of left as silent nulls."""
+    fp = results.get("env", {})
+    out = []
+    if not fp.get("revision"):
+        out.append("run revision unknown (not a git checkout, or git "
+                   "unavailable) — results cannot be tied to a code state")
+    ch = fp.get("corpus_hash") or ""
+    if len(ch) != 64:
+        out.append(f"corpus hash is not a full SHA-256 ({ch or 'missing'}) — "
+                   "corpus identity cannot be verified")
+    return out
+
+
 def render_markdown(results: dict) -> str:
     L = []
     fp = results.get("env", {})
@@ -386,6 +445,19 @@ def render_markdown(results: dict) -> str:
     notes = fp.get("notes") or {}
     if notes:
         L.append("- **notes**: " + "  ·  ".join(f"`{k}={v}`" for k, v in notes.items()))
+    L.append(f"- **hardware**: {fp.get('hardware_source', 'unlabelled')} "
+             "(client machine; server hardware only via --note)")
+    m = results.get("measurement")
+    if m:
+        tsr = m.get("token_source_runs") or {}
+        ts_txt = (", ".join(f"{k}={v}" for k, v in sorted(tsr.items()))
+                  if tsr else "not recorded per run")
+        L.append(f"- **measurement**: `{m.get('timing', '?')}` · tokenization: "
+                 f"{m.get('tokenization', '?')} · token_source runs: {ts_txt}")
+        if m.get("comparability_caveat"):
+            L.append(f"  - caveat: {m['comparability_caveat']}")
+    for w in provenance_warnings(results):
+        L.append(f"- **⚠️ provenance**: {w}")
     L.append("")
 
     single = results.get("single_stream", {})
@@ -401,26 +473,28 @@ def render_markdown(results: dict) -> str:
                      "p50/p99** is the measured wall-clock gap between updates "
                      "(p99 is the stutter); **tok/update** is how many tokens land "
                      "per update. TTFT in ms; decode = per-run tok/s.\n")
-            L.append("| category | passes | TTFT p50 | TTFT p99 | update p50 (ms) | update p99 (ms) | tok/update | decode t/s (med) | ±IQR | CV |")
-            L.append("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
+            L.append("| category | passes | TTFT p50 | TTFT p99 | update p50 (ms) | update p99 (ms) | tok/update | decode t/s (med) | decode t/s (wght) | ±IQR | CV |")
+            L.append("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
             for r in rows:
                 L.append(f"| {r['category']} | {r['runs']} | {_fmt(r['ttft_p50'])} | "
                          f"{_gate(r['ttft_p99'], r['ttft_p99_ok'])} | "
                          f"{_fmt(r['update_p50'])} | {_gate(r['update_p99'], r['tail_ok'])} | "
                          f"{_fmt2(r['tok_per_update'])} | {_fmt(r['decode_med'])} | "
+                         f"{_fmt(r['decode_weighted'])} | "
                          f"{_fmt(r['decode_iqr'])} | {r['decode_cv']*100:.1f}% |")
         else:
             L.append("ITL columns are tokens/sec: **1% low** = slowest tokens (stutter), "
                      "**median**, **99% high** = fastest. This server delivers one token "
                      "per update, so the update gap *is* the inter-token latency. "
                      "TTFT in ms; decode = per-run tok/s.\n")
-            L.append("| category | passes | TTFT p50 | TTFT p99 | ITL 1% low | ITL median | ITL 99% high | decode t/s (med) | ±IQR | CV |")
-            L.append("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
+            L.append("| category | passes | TTFT p50 | TTFT p99 | ITL 1% low | ITL median | ITL 99% high | decode t/s (med) | decode t/s (wght) | ±IQR | CV |")
+            L.append("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
             for r in rows:
                 L.append(f"| {r['category']} | {r['runs']} | {_fmt(r['ttft_p50'])} | "
                          f"{_gate(r['ttft_p99'], r['ttft_p99_ok'])} | "
                          f"{_gate(r['itl_low1'], r['tail_ok'])} | {_fmt(r['itl_med'])} | "
                          f"{_gate(r['itl_high99'], r['tail_ok'])} | {_fmt(r['decode_med'])} | "
+                         f"{_fmt(r['decode_weighted'])} | "
                          f"{_fmt(r['decode_iqr'])} | {r['decode_cv']*100:.1f}% |")
         # combined weighted
         weights = cfg.get("weights", {})
@@ -480,21 +554,23 @@ def render_markdown(results: dict) -> str:
                      "are the replay turns only; each session's cold seed "
                      "turn is reported separately — pooling them made p99 a "
                      "seed-queueing number.*\n")
-            L.append("| level | ok/req | aggregate t/s | replay TTFT p50 | replay TTFT p99 | seed TTFT p50 | replay hit (med) | per-req decode t/s (med) |")
-            L.append("|--:|--:|--:|--:|--:|--:|--:|--:|")
+            L.append("| level | ok/req | end-to-end t/s | decode t/s (wght) | replay TTFT p50 | replay TTFT p99 | seed TTFT p50 | replay hit (med) | per-req decode t/s (med) |")
+            L.append("|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
             for c in crows:
                 hit = f"{c['replay_hit_med'] * 100:.0f}%" \
                     if c["replay_hit_med"] is not None else "—"
                 L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
-                         f"{c['aggregate_tps']:.1f} | {_fmt(c['ttft_p50'])} | "
+                         f"{c['end_to_end_tps']:.1f} | {_fmt(c['aggregate_decode_tps'])} | "
+                         f"{_fmt(c['ttft_p50'])} | "
                          f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | "
                          f"{_fmt(c['seed_ttft_p50'])} | {hit} | {_fmt(c['decode_med'])} |")
         else:
-            L.append("| level | ok/req | aggregate t/s | TTFT p50 | TTFT p99 | per-req decode t/s (med) |")
-            L.append("|--:|--:|--:|--:|--:|--:|")
+            L.append("| level | ok/req | end-to-end t/s | decode t/s (wght) | TTFT p50 | TTFT p99 | per-req decode t/s (med) |")
+            L.append("|--:|--:|--:|--:|--:|--:|--:|")
             for c in crows:
                 L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
-                         f"{c['aggregate_tps']:.1f} | {_fmt(c['ttft_p50'])} | "
+                         f"{c['end_to_end_tps']:.1f} | {_fmt(c['aggregate_decode_tps'])} | "
+                         f"{_fmt(c['ttft_p50'])} | "
                          f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | {_fmt(c['decode_med'])} |")
         L.append("")
 

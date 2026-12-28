@@ -27,6 +27,16 @@ def _reasoning_body(cfg: Config) -> dict | None:
     return {"reasoning_effort": cfg.reasoning_effort}
 
 
+def _extra_body(cfg: Config) -> dict | None:
+    """One request-body overlay for every call site: reasoning effort plus any
+    explicit chat_template_kwargs. Both are top-level OpenAI body fields, so a
+    plain merge is correct; None keeps the server default body unchanged."""
+    body: dict = {}
+    body.update(cfg.extra_body() or {})
+    body.update(_reasoning_body(cfg) or {})
+    return body or None
+
+
 async def _one(endpoint: str, model: str, p: Prompt, cfg: Config,
                rng: random.Random, api_key: str | None = None) -> RunResult:
     msgs = with_nonce(p.messages, nonce(rng)) if cfg.unique_nonce else p.messages
@@ -35,7 +45,7 @@ async def _one(endpoint: str, model: str, p: Prompt, cfg: Config,
         max_tokens=p.max_tokens, temperature=cfg.effective_temp(),
         top_p=cfg.top_p, top_k=cfg.top_k, seed=cfg.seed,
         category=p.category, prompt_id=p.id, timeout=cfg.timeout_s,
-        api_key=api_key, extra_body=_reasoning_body(cfg))
+        api_key=api_key, extra_body=_extra_body(cfg))
 
 
 # --------------------------------------------------------------------------- #
@@ -95,7 +105,9 @@ async def concurrency_sweep(endpoint: str, model: str,
         if ctx_skip:
             out.append({
                 "level": level, "requests": planned, "ok": 0, "wall_s": 0.0,
-                "aggregate_tps": 0.0, "ttft_ms": [], "decode_tps": [],
+                "aggregate_tps": 0.0, "end_to_end_tps": 0.0,
+                "aggregate_decode_tps": None, "decode_wall_s": 0.0,
+                "ttft_ms": [], "decode_tps": [],
                 "tokens_per_update": [], "cached_tokens": [], "batched_runs": 0,
                 "sessions": level, "sessions_ok": 0, "skipped": ctx_skip,
                 "seed_ttft_ms": [], "replay_ttft_ms": [], "replay_hit_pct": [],
@@ -140,11 +152,23 @@ async def concurrency_sweep(endpoint: str, model: str,
         wall = time.perf_counter() - t0
         ok = [r for r in recs if r.ok]
         comp = sum((r.completion_tokens or 0) for r in ok)
+        # Two aggregates, deliberately separate (review R6): the token-weighted
+        # decode rate sum(completion_tokens)/sum(decode_wall) — queueing and
+        # inter-request pauses excluded, comparable across levels — and the
+        # end-to-end wall value comp/wall, which includes them. aggregate_tps
+        # keeps its historical name/value for old readers; end_to_end_tps is
+        # the explicit label.
+        decode_wall_s = sum((getattr(r, "decode_wall_ms", None) or 0.0)
+                            for r in ok) / 1000.0
         row = {
             "level": level,
             "requests": planned if multiturn else len(recs),
             "ok": len(ok), "wall_s": wall,
             "aggregate_tps": (comp / wall) if wall else 0.0,
+            "end_to_end_tps": (comp / wall) if wall else 0.0,
+            "aggregate_decode_tps": (comp / decode_wall_s) if decode_wall_s > 0
+                                    else None,
+            "decode_wall_s": decode_wall_s,
             "ttft_ms": [r.ttft_ms for r in ok if r.ttft_ms],
             "decode_tps": [r.decode_tps for r in ok if r.decode_tps],
             # Per-request gap series would dwarf the rest of the file at this
@@ -224,7 +248,7 @@ async def prefill_sweep(endpoint: str, model: str, cfg: Config, log=print,
                                      max_tokens=cfg.prefill_max_tokens, temperature=0.0,
                                      top_p=cfg.top_p, top_k=cfg.top_k, seed=cfg.seed,
                                      category="prefill", prompt_id=f"pp{depth}",
-                                     extra_body=_reasoning_body(cfg),
+                                     extra_body=_extra_body(cfg),
                                      timeout=cfg.timeout_s, api_key=api_key)
 
         rejected = False
@@ -285,7 +309,7 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
         r = await stream_chat(ep, model, msgs, max_tokens=p.max_tokens,
                              temperature=cfg.effective_temp(), top_p=cfg.top_p,
                              top_k=cfg.top_k, seed=cfg.seed, timeout=cfg.timeout_s,
-                             api_key=key, extra_body=_reasoning_body(cfg))
+                             api_key=key, extra_body=_extra_body(cfg))
         if not r.ok:
             # A pair only counts when BOTH calls succeed, so a mis-keyed
             # endpoint 401s every call and the sweep would otherwise end as a

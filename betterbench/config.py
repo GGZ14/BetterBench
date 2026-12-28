@@ -16,6 +16,10 @@ class Config:
     top_k: int | None = 20
     seed: int | None = None          # set (with greedy) for repeatability mode
     greedy: bool = False             # temperature=0 override for tight A/B
+    # explicit renderer/thinking request controls: merged into the request
+    # body as `chat_template_kwargs` (e.g. {"enable_thinking": false});
+    # None keeps the server's default body unchanged
+    chat_template_kwargs: dict | None = None
 
     # single-stream
     warmup: int = 3                  # discarded runs per category
@@ -74,6 +78,13 @@ class Config:
     def effective_temp(self) -> float:
         return 0.0 if self.greedy else self.temperature
 
+    def extra_body(self) -> dict | None:
+        if self.chat_template_kwargs is None:
+            return None
+        if not isinstance(self.chat_template_kwargs, dict):
+            raise ValueError("chat_template_kwargs must be a JSON object or null")
+        return {"chat_template_kwargs": dict(self.chat_template_kwargs)}
+
     def as_dict(self) -> dict:
         return asdict(self)
 
@@ -83,6 +94,9 @@ class Config:
         if path:
             data = json.loads(Path(path).read_text())
             for k, v in data.items():
-                if hasattr(cfg, k):
-                    setattr(cfg, k, v)
+                if not hasattr(cfg, k):
+                    continue
+                if k == "chat_template_kwargs" and v is not None and not isinstance(v, dict):
+                    raise ValueError("chat_template_kwargs must be a JSON object or null")
+                setattr(cfg, k, v)
         return cfg
