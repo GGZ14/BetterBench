@@ -21,7 +21,8 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                  no_usage: bool = False, reasoning: str = "off",
                  reasoning_tokens: int = 0, finish_reason: str = "stop",
                  api_key: str | None = None, burst: int = 1,
-                 prefix_cache: bool = False):
+                 prefix_cache: bool = False,
+                 models_404: bool = False, health_200: bool = False):
     """Build the request handler.
 
     Beyond the fixed-timing defaults (one token per chunk, which is what the
@@ -89,7 +90,16 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
             if not self._preauthorized():
                 self._unauthorized()
                 return
-            if self.path.rstrip("/").endswith("/v1/models"):
+            if self.path.rstrip("/").endswith("/health") and health_200:
+                body = b'{"status": "ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.rstrip("/").endswith("/v1/models") and models_404:
+                self.send_error(404)
+            elif self.path.rstrip("/").endswith("/v1/models"):
                 entry = {"id": "mock"}
                 if max_ctx:                      # advertise context like vLLM does
                     entry["max_model_len"] = max_ctx
@@ -200,6 +210,9 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                 if prefix_cache:
                     last["usage"]["prompt_tokens_details"] = \
                         {"cached_tokens": cached_tokens}
+                if reasoning_tokens > 0 and reasoning != "off":
+                    last["usage"]["completion_tokens_details"] = {
+                        "reasoning_tokens": min(reasoning_tokens, comp)}
             sse(last)
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()

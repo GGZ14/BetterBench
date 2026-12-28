@@ -44,6 +44,7 @@ class Prompt:
     max_tokens: int
     messages: list[dict]
     temperature: float | None = None   # per-prompt override (e.g. basalt-bench fixtures)
+    seed: int | None = None            # per-prompt sampling seed override
 
     @classmethod
     def from_obj(cls, o: dict) -> "Prompt":
@@ -55,6 +56,7 @@ class Prompt:
             max_tokens=int(o.get("max_tokens", 512)),
             messages=o["messages"],
             temperature=float(o["temperature"]) if o.get("temperature") is not None else None,
+            seed=int(o["seed"]) if o.get("seed") is not None else None,
         )
 
 

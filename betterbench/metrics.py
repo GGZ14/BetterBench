@@ -166,7 +166,7 @@ _Z = {0.90: 1.645, 0.95: 1.960, 0.99: 2.576}
 
 
 def required_pairs_for_mde(paired_cv: float, mde_pct: float, conf: float = 0.95,
-                           power: float = 0.80) -> int:
+                           power: float = 0.80) -> int | None:
     """Approx number of interleaved pairs needed to detect an mde_pct effect,
     given the observed coefficient of variation of the *paired difference*.
     n ~= ((z_alpha + z_beta) * CV / effect)^2  (effect as a fraction)."""
@@ -174,7 +174,7 @@ def required_pairs_for_mde(paired_cv: float, mde_pct: float, conf: float = 0.95,
     z_b = {0.80: 0.842, 0.90: 1.282, 0.95: 1.645}.get(power, 0.842)
     eff = mde_pct / 100.0
     if eff <= 0 or paired_cv <= 0:
-        return 0
+        return None
     return int(math.ceil(((z_a + z_b) * paired_cv / eff) ** 2))
 
 

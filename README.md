@@ -16,6 +16,20 @@ summarization and chat. Compare two servers with a paired A/B test, or open the
 The screenshots show a five-pass Qwen4 smoke test recorded with BetterBench 0.6.1
 and rendered with 26.12.1.1.
 
+### Result provenance (schema 3)
+
+Fresh `results.json` / `ab.json` envelopes record a `measurement` block
+(timing source, per-phase token-source counts, comparability caveat), a
+64-hex `corpus_hash` over the loaded corpus *content* (prompts as sent before
+per-request nonces; synthetic prefill/multiturn bodies are named in
+`corpus_sources`, not hashed), and the client code revision (`-dirty` when
+the tree had uncommitted changes). Schema ≤2 envelopes remain readable;
+their short hashes and missing measurement blocks render as legacy/unknown
+rather than as proven values. Token counts fall back to streamed-chunk
+counts (labelled `local_fallback`) only when the server sends no usable
+`usage` block.
+
+
 ## Install
 
 ```bash
@@ -191,7 +205,9 @@ it was computed over. A run cut off before `</think>` is recorded as `unknown`, 
 answer.
 
 **Prompt-processing (prefill) sweep** — prefill throughput (prompt tokens ÷ TTFT) at
-increasing input depth (2K → 64K), with a cold prefix cache and tiny decode, so you see how
+increasing input depth (2K → 64K), with a cold prefix cache by default (each pass carries a
+fresh nonce; `--prefill-cacheable` deliberately sends the identical prompt to measure
+warm-cache reuse instead) and tiny decode, so you see how
 prompt processing scales for long-context / RAG / big-file workloads. This sweep is the only
 place BetterBench reports prefill throughput: on the short prompts of the single-stream
 corpus, TTFT is mostly fixed per-request overhead rather than prefill work, so a per-category

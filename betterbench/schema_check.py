@@ -38,6 +38,7 @@ def validate_results(results) -> list[str]:
             issues.append(f"missing required top-level key: {key}")
     if not isinstance(results.get("schema"), int) or results.get("schema", 0) < 1:
         issues.append("schema must be an integer >= 1")
+    schema_no = results.get("schema") if isinstance(results.get("schema"), int) else 0
     env = results.get("env")
     if isinstance(env, dict):
         for key in _REQUIRED_ENV:
@@ -50,16 +51,25 @@ def validate_results(results) -> list[str]:
             issues.append("env.revision is null — run cannot be tied to a "
                           "code state; the report must warn about this")
         ch = env.get("corpus_hash")
-        if ch is None:
+        if ch is None and schema_no >= 3:
             issues.append("env.corpus_hash missing")
-        elif not SHA256_HEX.match(str(ch)):
+        elif schema_no >= 3 and not SHA256_HEX.match(str(ch)):
+            # 64-hex content hash is a schema-3 requirement; schema <=2
+            # envelopes carry short legacy digests and stay valid.
             issues.append(f"env.corpus_hash is not a full 64-hex SHA-256: {ch!r}")
     elif "env" in results:
         issues.append("env must be an object")
+    if isinstance(env, dict):
+        cs = env.get("corpus_sources")
+        if schema_no >= 3 and not cs:
+            issues.append("env.corpus_sources missing on a schema>=3 run")
+        elif cs is not None and not (isinstance(cs, list)
+                                     and all(isinstance(x, str) for x in cs)):
+            issues.append("env.corpus_sources must be a list of strings")
     m = results.get("measurement")
     if m is None:
-        if isinstance(results.get("schema"), int) and results["schema"] >= 2:
-            issues.append("measurement block missing on a schema>=2 run — "
+        if schema_no >= 3:
+            issues.append("measurement block missing on a schema>=3 run — "
                           "timing provenance not recorded")
     elif not isinstance(m, dict):
         issues.append("measurement must be an object")
@@ -70,4 +80,21 @@ def validate_results(results) -> list[str]:
         if m.get("timing") not in (None, "client_http_stream"):
             issues.append(f"measurement.timing must be 'client_http_stream', "
                           f"got {m['timing']!r}")
+        counts = m.get("token_source_runs")
+        if isinstance(counts, dict):
+            if any(not isinstance(v, int) or v < 0 for v in counts.values()):
+                issues.append("measurement.token_source_runs counts must be "
+                              "nonnegative integers")
+            measured = any(results.get(k) for k in
+                           ("single_stream", "prefill", "concurrency"))
+            if measured and schema_no >= 3 and not counts:
+                issues.append("measurement.token_source_runs empty on a "
+                              "measured schema>=3 run")
+    # Paired A/B provenance, when recorded, covers exactly the counted pairs.
+    if "pairs" in results and results.get("token_sources") is not None:
+        ts_ab = results["token_sources"]
+        seq = ts_ab.values() if isinstance(ts_ab, dict) else [ts_ab]
+        n_calls = sum(len(lst or []) for lst in seq)
+        if n_calls != 2 * int(results.get("pairs") or 0):
+            issues.append("token_sources length does not match 2*pairs")
     return issues

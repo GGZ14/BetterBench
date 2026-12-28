@@ -2,13 +2,15 @@
 
 `config/bb-basalt-bench-fixtures.json` + `config/basalt-bench-corpus/` measure
 the three basalt-bench decode fixtures **conv**, **struct** and **prose** through
-the OpenAI chat API so that their timings can be compared directly with
-`basalt-bench -t conv,struct,prose`:
+the OpenAI chat API as a comparable proxy for
+`basalt-bench -t conv,struct,prose` (the profile sends one fresh global nonce
+per request to defeat prefix caching; basalt-bench sends fixed pre-tokenized
+prompts — see the caveats below):
 
 | Category | Prompt | max_tokens | temperature |
 |---|---|---:|---:|
 | conv | Explain how a B-tree differs from an LSM tree, with a worked example of each. About 600 words. | 1200 | 0.6 |
-| struct | JSON array describing eight realistic software deployment checks (`check`, `purpose`, `expected`, `failure_action`) | 8192 | 0.0 |
+| struct | Return a JSON array describing eight realistic software deployment checks. Each object must contain check, purpose, expected, and failure_action fields. Return valid JSON only. | 8192 | 0.0 |
 | prose | Write an essay on the Odyssey. | 1200 | 0.6 |
 
 Per-prompt `temperature` is a corpus field (`Prompt.temperature`) and overrides
@@ -32,8 +34,10 @@ python3 -m betterbench.cli run --no-update-check \
   and client parsing included); basalt-bench reports engine-internal decode
   timing (`decode_ms`, `tok_s`) with speculation statistics. Compare decode
   throughput and ordering, not exact milliseconds.
-- basalt-bench enables `--grammar on` for `struct`; BetterBench sends plain
-  chat requests. Grammar-constrained output changes decode work.
+- Grammar handling differs by fixture and basalt-bench version: the
+  inspected tree constrains `conv` with a JSON schema (`--grammar on` by
+  default) while `struct` runs unconstrained. BetterBench sends plain chat
+  requests for all three. Grammar-constrained output changes decode work.
 - basalt-bench sends pre-tokenized chat-templated token IDs from `conv.ids`,
   `struct.ids`, `prose.ids`; BetterBench sends text rendered by the server's
   chat template. Token counts should be checked against `usage.prompt_tokens`.

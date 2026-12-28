@@ -20,8 +20,11 @@ def run_gaps_ms(r: dict) -> list[float]:
     if gaps is not None:
         return gaps
     itl = r.get("itl_ms") or []
-    comp, n = r.get("completion_tokens"), r.get("n_chunks")
-    if itl and comp and n:
+    _ct = r.get("completion_tokens")
+    comp = (_ct if isinstance(_ct, int) and not isinstance(_ct, bool)
+            and _ct > 0 else None)
+    n = r.get("n_chunks")
+    if itl and comp and isinstance(n, int) and not isinstance(n, bool) and n > 0:
         return [x * comp / n for x in itl]
     return list(itl)
 
@@ -54,7 +57,10 @@ def run_chunking(r: dict) -> str:
     deliveries — is judged by exactly the same rule as a fresh one. The stored
     flag is only a fallback for a record that has no usage counts at all.
     """
-    comp, n = r.get("completion_tokens"), run_deliveries(r)
+    _ct = r.get("completion_tokens")
+    comp = (_ct if isinstance(_ct, int) and not isinstance(_ct, bool)
+            and _ct > 0 else None)
+    n = run_deliveries(r)
     if comp and n:
         return classify_chunking(comp, n)[0]
     if r.get("chunk_token_mismatch"):
@@ -67,12 +73,23 @@ def run_is_batched(r: dict) -> bool:
     return run_chunking(r) == "batched"
 
 
+def _valid_tokens(r: dict) -> int:
+    """Validated token count for aggregates: positive-int completion_tokens,
+    else the chunk count. Bool/string usage values are ignored, never
+    counted as one token or crashed on."""
+    ct = r.get("completion_tokens")
+    if isinstance(ct, int) and not isinstance(ct, bool) and ct > 0:
+        return ct
+    n = r.get("n_chunks")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+
+
 def _collect(recs: list[dict]):
     ok = [r for r in recs if r.get("ok")]
     ttft = [r["ttft_ms"] for r in ok if r.get("ttft_ms")]
     dtps = [r["decode_tps"] for r in ok if r.get("decode_tps")]
     gaps = [x for r in ok for x in run_delivery_gaps(r)]
-    comp = [r.get("completion_tokens") or 0 for r in ok]
+    comp = [_valid_tokens(r) for r in ok]
     chunks = [run_deliveries(r) for r in ok]
     batched = sum(1 for r in ok if run_is_batched(r))
     return ttft, dtps, gaps, comp, chunks, batched
@@ -105,7 +122,7 @@ def _category_row(cat: str, recs: list[dict]) -> dict:
     # across the category". Mirroring the client expression keeps a
     # zero-token usage record with chunks in both populations.
     def _eff_tokens(r):
-        return r.get("completion_tokens") or r.get("n_chunks") or 0
+        return _valid_tokens(r)
     # Same population and token definition as per-run decode_tps
     # ((tokens - 1) / decode_wall): eligible runs have a decode wall and more
     # than one token; the first token belongs to TTFT.
@@ -130,6 +147,7 @@ def _category_row(cat: str, recs: list[dict]) -> dict:
         "batched": batched > 0,
         "decode_med": dtps_d.median, "decode_iqr": dtps_d.iqr, "decode_cv": dtps_d.cv,
         "decode_weighted": (w_tok / w_wall) if w_wall > 0 else None,
+        "decode_weighted_n": len(_elig),
     }
     # Per-token ITL exists only when the server delivers one token per update.
     # When several tokens land in one update they arrived together, so there is
@@ -155,20 +173,41 @@ def reasoning_rows(results: dict) -> list[dict]:
     rows = []
     for cat, recs in results.get("single_stream", {}).items():
         ok = [r for r in recs if r.get("ok")]
-        known = [r for r in ok if r.get("reasoning_source") in ("channel",
-                                                                "inline_marker")
-                 and r.get("reasoning_tokens_est") is not None]
-        answered = [r for r in known if r.get("ttfa_ms") is not None]
+
+        def _split(r):
+            # Exact server split (usage reasoning_tokens) beats the
+            # character-apportioned estimate; both feed the same share.
+            if (isinstance(r.get("reasoning_tokens"), int)
+                    and isinstance(r.get("answer_tokens"), int)
+                    and r.get("reasoning_tokens_source")):
+                return r["reasoning_tokens"], r["answer_tokens"]
+            if (r.get("reasoning_source") in ("channel", "inline_marker")
+                    and r.get("reasoning_tokens_est") is not None):
+                return r["reasoning_tokens_est"], r.get("answer_tokens_est") or 0
+            return None
+
+        known = [r for r in ok if _split(r) is not None]
+        exact_n = sum(1 for r in known
+                      if isinstance(r.get("reasoning_tokens"), int)
+                      and isinstance(r.get("answer_tokens"), int)
+                      and r.get("reasoning_tokens_source"))
+        # TTFA population is independent of the token split: any run that
+        # produced an answer token has a TTFA, split-known or not.
+        answered = [r for r in ok if r.get("ttfa_ms") is not None]
         never = sum(1 for r in ok if r.get("truncated_in_reasoning")
-                    or r.get("reasoning_source") == "unknown")
-        r_tok = sum(r["reasoning_tokens_est"] for r in known)
-        tot_tok = r_tok + sum(r.get("answer_tokens_est") or 0 for r in known)
+                    or (r.get("reasoning_source") == "unknown"
+                        and r.get("ttfa_ms") is None)
+                    or (_split(r) is not None and _split(r)[1] == 0))
+        r_tok = sum(_split(r)[0] for r in known)
+        tot_tok = r_tok + sum(_split(r)[1] for r in known)
         enough = len(known) >= SPLIT_MIN_RUNS and (
             len(known) / len(ok) >= SPLIT_MIN_SHARE if ok else False)
         rows.append({
             "category": cat,
             "runs": len(ok),
             "known": len(known),
+            "exact_n": exact_n,
+            "ttfa_n": len(answered),
             "answered": len(answered),
             "never_answered": never,
             "reasoning_share": (r_tok / tot_tok) if (enough and tot_tok) else None,
@@ -259,8 +298,10 @@ def concurrency_rows(results: dict) -> list[dict]:
         dd = summarize(s.get("decode_tps", []))
         sd = summarize(s.get("seed_ttft_ms", []))
         hd = summarize(s.get("replay_hit_pct", []))
+        shd = summarize(s.get("cached_share") or [])
         rows.append({
             "level": s["level"], "ok": s["ok"], "requests": s["requests"],
+            "cached_share_med": shd.median if shd.n else None,
             "aggregate_tps": s["aggregate_tps"],
             "end_to_end_tps": s.get("end_to_end_tps", s["aggregate_tps"]),
             "aggregate_decode_tps": s.get("aggregate_decode_tps"),
@@ -282,8 +323,9 @@ def temperature_overrides(results: dict, cfg: dict) -> list[float]:
                     for recs in results.get("single_stream", {}).values()
                     for r in recs if r.get("temperature") is not None})
     run_temp = 0.0 if cfg.get("greedy") else cfg.get("temperature")
-    if run_temp is not None and set(temps) <= {float(run_temp)}:
-        return []
+    if run_temp is not None:
+        # The inherited run temperature is not an override.
+        temps = [t for t in temps if t != float(run_temp)]
     return temps
 
 
@@ -300,11 +342,22 @@ def temperature_by_category(results: dict) -> dict[str, list[float]]:
     return out
 
 
+def prefill_hot_note(cfg: dict) -> str:
+    """One shared explanation for a hot (>=50% cached) prefill depth, so the
+    markdown and HTML warnings cannot drift apart."""
+    if prefill_cache_state(cfg) == "legacy":
+        return ("Those legacy passes may have sent byte-identical prompts "
+                "(no per-pass nonce was recorded).")
+    return ("Each pass should already carry a fresh nonce (only "
+            "`--prefill-cacheable` sends a cacheable prompt); a persistent "
+            "KV tier (RAM/SSD) can still serve a warm prefix across passes.")
+
+
 def prefill_cache_state(cfg: dict) -> str:
     """'warm' | 'cold' | 'legacy': how a prefill sweep was sent, based only on
-    what the envelope proves. Pre-P3 runs had no `prefill_cacheable` field and
-    followed `unique_nonce`; nonce=True already meant a fresh nonce per pass,
-    so those runs are cold, not legacy."""
+    what the envelope proves. Envelopes predating the `prefill_cacheable`
+    field followed `unique_nonce`; nonce=True already meant a fresh nonce
+    per pass, so those runs are cold, not legacy."""
     if cfg.get("prefill_cacheable"):
         return "warm"
     if "prefill_cacheable" in cfg:
@@ -336,7 +389,7 @@ def prefill_rows(results: dict) -> list[dict]:
             "pp_low1": pp.low_1pct, "pp_med": pp.median, "pp_p99": pp.p99,
             "pp_n": pp.n,
             "cached_share_med": sh.median if sh.n else None,
-            "cacheable": d.get("cacheable"),   # None = legacy pre-P3 result
+            "cacheable": d.get("cacheable"),   # None = legacy result (field absent)
             "pp_tail_ok": enough_samples_for_percentile(pp.n, 99),
         })
     return rows
@@ -425,8 +478,29 @@ def cache_hits(results: dict) -> int:
     return n
 
 
+def cache_hits_by_phase(results: dict) -> dict[str, int]:
+    """Prefix-cache hit counts split by phase, so a deliberately warm
+    prefill sweep cannot mask unexpected hits in the decode corpus."""
+    out: dict[str, int] = {}
+    for r in (results.get("single_stream") or {}).values():
+        out["single_stream"] = out.get("single_stream", 0) + sum(
+            1 for x in r if x.get("cached_tokens"))
+    out["prefill"] = sum(1 for d in results.get("prefill", [])
+                         for c in d.get("cached_tokens", []) if c)
+    # Multiturn replay hits are the designed measurement, not an unexpected
+    # cold-cache violation; seed-turn hits still count as unexpected.
+    conc = 0
+    for row in results.get("concurrency", []):
+        if "replay_ttft_ms" in row:
+            conc += sum(1 for c in row.get("seed_cached_tokens", []) if c)
+        else:
+            conc += sum(1 for c in row.get("cached_tokens", []) if c)
+    out["concurrency"] = conc
+    return out
+
+
 def build_measurement(results: dict) -> dict:
-    """The mandatory measurement block (review R5/R6): what was timed, where
+    """The mandatory measurement block: what was timed, where
     token counts came from, and what that makes the numbers comparable to.
     Written into results.json by the CLI; renderers read it, never recompute."""
     counts: dict[str, int] = {}
@@ -554,15 +628,22 @@ def render_markdown(results: dict) -> str:
                         "reuse is the measurement target)")
         elif state == "legacy":
             # Warmth is not provable and "cold" would be a false claim.
-            bits.append("**prefill**: legacy pre-P3 run (warmth not provable; with "
+            bits.append("**prefill**: legacy run (warmth not provable; with "
                         "unique_nonce=false or absent the corpus nonce also applied "
                         "to prefill — prefix-cache hits possible)")
         else:
-            bits.append("**prefill**: cold (fresh nonce per pass, independent of the corpus nonce)")
-    hits = cache_hits(results)
-    if hits:
-        bits.append(f"**⚠️ {hits} requests served from the server's prefix cache — "
-                    f"these numbers are not cold**")
+            bits.append("**prefill**: intended cold (fresh nonce per pass, independent of the corpus nonce; hit share reported per depth)")
+    hits = cache_hits_by_phase(results)
+    total_hits = sum(hits.values())
+    warm_expected = hits.get("prefill", 0) if (
+        prefill_cache_state(cfg) == "warm" and results.get("prefill")) else 0
+    unexpected = total_hits - warm_expected
+    if warm_expected:
+        bits.append(f"{warm_expected} prefill requests served from the prefix "
+                    f"cache (expected with --prefill-cacheable)")
+    if unexpected:
+        bits.append(f"**⚠️ {unexpected} requests served from the server's "
+                    f"prefix cache — these numbers are not cold**")
     if tuple(phases) != DEFAULT_PHASES:
         bits.append(f"**phases**: {', '.join(phases) or 'none'}")
     L.append("  ·  ".join(bits))
@@ -633,7 +714,7 @@ def render_markdown(results: dict) -> str:
             lead = (f"update p99 ≈ **{_fmt(comb['update_p99'])} ms**" if batched
                     else f"ITL 1%-low ≈ **{_fmt(comb['itl_low1'])} t/s**")
             L.append(f"\n**Combined (weighted {', '.join(f'{k}:{v}' for k,v in weights.items() if k in single)})** "
-                     f"— decode t/s median ≈ **{_fmt(comb['decode'])}**, {lead}, "
+                     f"— decode t/s (weighted) ≈ **{_fmt(comb['decode'])}**, {lead}, "
                      f"TTFT p50 ≈ **{_fmt0(comb['ttft_p50'])} ms**")
         n_batched = sum(r["batched_runs"] for r in rows)
         n_runs = sum(r["runs"] for r in rows)
@@ -657,13 +738,22 @@ def render_markdown(results: dict) -> str:
                      if r["reasoning_share"] is not None else "—")
             L.append(f"| {r['category']} | {r['known']}/{r['runs']} | {share} | "
                      f"{_fmt(r['ttfa_p50'])} | {r['never_answered']}/{r['runs']} |")
+        _exact = sum(r.get("exact_n", 0) for r in rrows)
+        _known = sum(r["known"] for r in rrows)
+        if _exact and _exact >= _known:
+            _split_src = "Split from server-reported reasoning token counts (exact)."
+        elif _exact:
+            _split_src = ("Split mixes exact server counts with character-apportioned "
+                          "estimates on runs without them.")
+        else:
+            _split_src = ("Token counts are apportioned by character count, so the "
+                          "share is an estimate — punctuation-dense answers (json, "
+                          "code) are under-counted.")
         L.append(f"\n*A `—` means too few runs reached an answer to say "
                  f"(fewer than {SPLIT_MIN_RUNS}, or under half the passes). Runs "
                  f"cut off before any answer began are counted, not folded in: "
                  f"crediting their output as an answer would flatter the result. "
-                 f"Token counts are apportioned by character count, so the share "
-                 f"is an estimate — punctuation-dense answers (json, code) are "
-                 f"under-counted.*")
+                 f"{_split_src}*")
         L.append("")
 
     trunc, tot = truncation_summary(results)
@@ -684,25 +774,34 @@ def render_markdown(results: dict) -> str:
                      "are the replay turns only; each session's cold seed "
                      "turn is reported separately — pooling them made p99 a "
                      "seed-queueing number.*\n")
-            L.append("| level | ok/req | end-to-end t/s | decode t/s (wght) | replay TTFT p50 | replay TTFT p99 | seed TTFT p50 | replay hit (med) | per-req decode t/s (med) |")
-            L.append("|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
+            L.append("| level | ok/req | end-to-end t/s | decode t/s (wght) | cache hit (med) | replay TTFT p50 | replay TTFT p99 | seed TTFT p50 | replay hit (med) | per-req decode t/s (med) |")
+            L.append("|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
             for c in crows:
                 hit = f"{c['replay_hit_med'] * 100:.0f}%" \
                     if c["replay_hit_med"] is not None else "—"
+                share = (f"{c['cached_share_med']*100:.0f}%"
+                         if c.get("cached_share_med") is not None else "—")
                 L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
                          f"{c['end_to_end_tps']:.1f} | {_fmt(c['aggregate_decode_tps'])} | "
+                         f"{share} | "
                          f"{_fmt(c['ttft_p50'])} | "
                          f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | "
                          f"{_fmt(c['seed_ttft_p50'])} | {hit} | {_fmt(c['decode_med'])} |")
         else:
-            L.append("| level | ok/req | end-to-end t/s | decode t/s (wght) | TTFT p50 | TTFT p99 | per-req decode t/s (med) |")
+            L.append("| level | ok/req | end-to-end t/s | decode t/s (wght) | cache hit (med) | TTFT p50 | TTFT p99 | per-req decode t/s (med) |")
             L.append("|--:|--:|--:|--:|--:|--:|--:|")
             for c in crows:
+                share = (f"{c['cached_share_med']*100:.0f}%"
+                         if c.get("cached_share_med") is not None else "—")
                 L.append(f"| {c['level']} | {c['ok']}/{c['requests']} | "
                          f"{c['end_to_end_tps']:.1f} | {_fmt(c['aggregate_decode_tps'])} | "
+                         f"{share} | "
                          f"{_fmt(c['ttft_p50'])} | "
                          f"{_gate(c['ttft_p99'], c['ttft_p99_ok'])} | {_fmt(c['decode_med'])} |")
-        L.append("")
+        L.append("*decode t/s (wght)* = token-weighted decode, "
+                 "Σ(tokens−1)/Σ(decode wall) over eligible runs (same definition "
+                 "as single-stream decode (wght)); *end-to-end t/s* divides all "
+                 "completed tokens by the level's wall time.\n")
 
     prefill = results.get("prefill", [])
     if prefill:
@@ -729,14 +828,7 @@ def render_markdown(results: dict) -> str:
                      f"{_gate(d['pp_p99'], d['pp_tail_ok'])} | {share_txt} |")
         if hot:
             depths = ", ".join(f"~{d}" for d, _ in hot)
-            if prefill_cache_state(cfg) == "legacy":
-                nonce_txt = ("Those legacy passes may have sent byte-identical "
-                             "prompts (no per-pass nonce was recorded).")
-            else:
-                nonce_txt = ("Each pass should already carry a fresh nonce (only "
-                             "`--prefill-cacheable` sends a cacheable prompt); a "
-                             "persistent KV tier (RAM/SSD) can still serve a warm "
-                             "prefix across passes.")
+            nonce_txt = prefill_hot_note(cfg)
             L.append(f"\n*⚠️ At {depths} tokens the server reported ≥50% of prompt "
                      f"tokens as prefix-cache hits: those rows measure cache reuse, "
                      f"not prompt processing. {nonce_txt}*")
@@ -808,7 +900,18 @@ def _combined(rows, weights):
         vals = [(w.get(r["category"], 0), r[key]) for r in rows if r[key] is not None]
         s = sum(wt for wt, _ in vals)
         return sum(wt * v for wt, v in vals) / s if s else None
-    return {"decode": wavg("decode_med"), "itl_low1": wavg("itl_low1"),
+    def wavg_decode():
+        vals = []
+        for r in rows:
+            v = r.get("decode_weighted")
+            if v is None:
+                v = r.get("decode_med")
+            if v is not None:
+                vals.append((w.get(r["category"], 0), v))
+        sw = sum(wt for wt, _ in vals)
+        return sum(wt * v for wt, v in vals) / sw if sw else None
+
+    return {"decode": wavg_decode(), "itl_low1": wavg("itl_low1"),
             "update_p50": wavg("update_p50"), "update_p99": wavg("update_p99"),
             "ttft_p50": wavg("ttft_p50")}
 
@@ -821,7 +924,12 @@ def render_ab_markdown(ab: dict) -> str:
     if effort is not None:
         L.append(f"- **requested reasoning effort**: {effort}")
     temps = sorted({float(x) for x in (ab.get("temperatures") or []) if x is not None})
-    if temps:
+    by_cat = ab.get("temperatures_by_category") or {}
+    if by_cat:
+        L.append("- **per-prompt temperatures**: " + ", ".join(
+            f"{c}={','.join(str(float(x)) for x in by_cat[c])}"
+            for c in sorted(by_cat)))
+    elif temps:
         L.append("- **per-prompt temperatures**: " + ", ".join(str(x) for x in temps))
     meas = ab.get("measurement") or {}
     if meas.get("tokenization"):
@@ -836,8 +944,22 @@ def render_ab_markdown(ab: dict) -> str:
         L.append("- **token sources**: " + ", ".join(
             f"{k}={v}" for k, v in sorted(counts.items())))
     mde = ab.get("target_mde_pct", 1.0)
+    _pn = ab.get("pairs_needed_for_mde")
     L.append(f"- paired CV of decode diff: {ab['paired_cv']*100:.2f}%  ·  "
-             f"pairs needed for {mde}% MDE: ~{ab['pairs_needed_for_mde']}\n")
+             f"pairs needed for {mde}% MDE: "
+             f"{('~' + str(_pn)) if _pn else 'insufficient data'}\n")
+    _w = ab.get("weighted") or {}
+    if _w.get("pct_diff") is not None:
+        L.append(f"- token-weighted decode: A {_fmt(_w['a_tps'])} t/s vs "
+                 f"B {_fmt(_w['b_tps'])} t/s (Δ {_w['pct_diff']:+.2f}%)")
+    _sides = ab.get("sources_by_side") or {}
+    _sa = sorted(set(_sides.get("a") or []))
+    _sb = sorted(set(_sides.get("b") or []))
+    _mismatch = bool(ab.get("pair_source_mismatch")) or bool(_sa and _sb and _sa != _sb)
+    if _mismatch:
+        L.append(f"- **token sources differ per side (A: {', '.join(_sa)}; "
+                 f"B: {', '.join(_sb)}) — decode verdict withheld, the two "
+                 f"sides were not counted the same way**")
     gap = ab.get("gap_median") or ab.get("itl_median") or {}
     gap_label = ("Stream-update gap, median (B vs A)" if gap.get("batched")
                  else "ITL median smoothness (B vs A)")
@@ -850,5 +972,8 @@ def render_ab_markdown(ab: dict) -> str:
         direction = "" if d.get("higher_is_better", True) else "  ·  lower is better"
         L.append(f"- Δ = **{d['pct_diff']:+.2f}%**  ({conf}% CI [{d['ci_low_pct']:+.2f}%, "
                  f"{d['ci_high_pct']:+.2f}%]){direction}")
-        L.append(f"- **{d['verdict']}**\n")
+        if _mismatch and key == "decode_tps":
+            L.append("- **inconclusive — token sources differ per side**\n")
+        else:
+            L.append(f"- **{d['verdict']}**\n")
     return "\n".join(L)

@@ -37,23 +37,35 @@ def _extra_body(cfg: Config) -> dict | None:
     return body or None
 
 
+def _prompt_temp(cfg: Config, p: Prompt) -> float:
+    """Effective sampling temperature for one prompt: an explicit --greedy
+    run wins over per-prompt temperatures; otherwise the corpus override
+    wins over the run-level temperature."""
+    if cfg.greedy:
+        return 0.0
+    return p.temperature if p.temperature is not None else cfg.effective_temp()
+
+
 def _effective_tokens(r) -> int:
-    """The client's token definition (completion_tokens or n_chunks), so the
-    weighted aggregates aggregate exactly the population per-run decode_tps
-    was computed on — including fallback runs and zero-token usage records."""
-    return (getattr(r, "completion_tokens", None)
-            or getattr(r, "n_chunks", None) or 0)
+    """Validated token count: a positive int completion_tokens, else the
+    chunk count. Bool/string usage values never reach the aggregates."""
+    ct = getattr(r, "completion_tokens", None)
+    if isinstance(ct, int) and not isinstance(ct, bool) and ct > 0:
+        return ct
+    n = getattr(r, "n_chunks", None)
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
 
 
 async def _one(endpoint: str, model: str, p: Prompt, cfg: Config,
                rng: random.Random, api_key: str | None = None) -> RunResult:
     msgs = with_nonce(p.messages, nonce(rng)) if cfg.unique_nonce else p.messages
-    temp = p.temperature if p.temperature is not None else cfg.effective_temp()
+    temp = _prompt_temp(cfg, p)
     res = await stream_chat(
         endpoint, model, msgs,
         max_tokens=p.max_tokens,
         temperature=temp,
-        top_p=cfg.top_p, top_k=cfg.top_k, seed=cfg.seed,
+        top_p=cfg.top_p, top_k=cfg.top_k,
+        seed=p.seed if p.seed is not None else cfg.seed,
         category=p.category, prompt_id=p.id, timeout=cfg.timeout_s,
         api_key=api_key, extra_body=_extra_body(cfg))
     res.temperature = temp
@@ -171,7 +183,7 @@ async def concurrency_sweep(endpoint: str, model: str,
         _elig = [r for r in ok if (getattr(r, "decode_wall_ms", None) or 0.0) > 0
                  and _effective_tokens(r) > 1]
         comp_decode = sum(_effective_tokens(r) - 1 for r in _elig)
-        # Two aggregates, deliberately separate (review R6): the token-weighted
+        # Two aggregates, deliberately separate: the token-weighted
         # decode rate sum((tokens-1))/sum(decode_wall) over eligible runs —
         # queueing and inter-request pauses excluded, comparable across levels —
         # and the end-to-end wall value comp/wall, which includes them. aggregate_tps
@@ -189,6 +201,9 @@ async def concurrency_sweep(endpoint: str, model: str,
                                     else None,
             "decode_tokens": comp_decode,
             "decode_wall_s": decode_wall_s,
+            "cached_share": [r.cached_tokens / r.prompt_tokens for r in ok
+                             if getattr(r, "prompt_tokens", None)
+                             and getattr(r, "cached_tokens", None) is not None],
             "ttft_ms": [r.ttft_ms for r in ok if r.ttft_ms],
             "decode_tps": [r.decode_tps for r in ok if r.decode_tps],
             # Per-request gap series would dwarf the rest of the file at this
@@ -207,6 +222,8 @@ async def concurrency_sweep(endpoint: str, model: str,
             row.update({
                 "sessions": level,
                 "sessions_ok": sessions_ok,
+                "seed_cached_tokens": [r.cached_tokens for r in seeds
+                                       if r.ok and r.cached_tokens is not None],
                 "seed_ttft_ms": [r.ttft_ms for r in seeds
                                  if r.ok and r.ttft_ms],
                 "replay_ttft_ms": [r.ttft_ms for r in replays
@@ -330,6 +347,14 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
     n_failed = 0
     call_temps: list[float] = []
     call_sources: list[str] = []
+    temps_by_cat: dict[str, list[float]] = {}
+    sources_a: list[str] = []
+    sources_b: list[str] = []
+    attempted = {"a": 0, "b": 0}
+    failed = {"a": 0, "b": 0}
+    pair_mismatch = False
+    wtok_a = wtok_b = 0
+    wwall_a = wwall_b = 0.0
 
     def med(samples):
         return float(np.median(samples)) if samples else None
@@ -338,12 +363,16 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
         # A null A/B (same endpoint for a and b) gets a's key for both calls —
         # correct when the box is one server, and the keys are equal when they
         # are not.
+        side = "a" if ep == endpoint_a else "b"
+        attempted[side] += 1
         key = api_key_a if ep == endpoint_a else api_key_b
-        temp = p.temperature if p.temperature is not None else cfg.effective_temp()
+        temp = _prompt_temp(cfg, p)
         r = await stream_chat(ep, model, msgs, max_tokens=p.max_tokens,
                              temperature=temp,
                              top_p=cfg.top_p,
-                             top_k=cfg.top_k, seed=cfg.seed, timeout=cfg.timeout_s,
+                             top_k=cfg.top_k,
+                             seed=p.seed if p.seed is not None else cfg.seed,
+                             timeout=cfg.timeout_s,
                              api_key=key, extra_body=_extra_body(cfg))
         r.temperature = temp
         if not r.ok:
@@ -352,6 +381,7 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
             # silent "pairs: 0". Surface each failure like the sibling phases.
             nonlocal n_failed
             n_failed += 1
+            failed[side] += 1
             log(f"  ! {ep}: {r.error}")
         return r
 
@@ -379,6 +409,18 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
             # Provenance covers measured pairs only: warmup and unpaired calls
             # are not measurement runs and must not enter the counts.
             call_temps += [ra.temperature, rb.temperature]
+            _sa = getattr(ra, "token_source", None) or "unknown"
+            _sb = getattr(rb, "token_source", None) or "unknown"
+            if _sa != _sb:
+                pair_mismatch = True
+            sources_a.append(_sa)
+            sources_b.append(_sb)
+            wtok_a += _effective_tokens(ra) - 1
+            wtok_b += _effective_tokens(rb) - 1
+            wwall_a += (ra.decode_wall_ms or 0.0) / 1000.0
+            wwall_b += (rb.decode_wall_ms or 0.0) / 1000.0
+            temps_by_cat.setdefault(p.category, []).extend(
+                [ra.temperature, rb.temperature])
             call_sources += [getattr(ra, "token_source", None) or "unknown",
                              getattr(rb, "token_source", None) or "unknown"]
             if ra.chunking == "batched" or rb.chunking == "batched":
@@ -391,6 +433,11 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
                 break
 
     tps = paired_compare(a_tps, b_tps, "decode_tps", cfg.conf, higher_is_better=True)
+    tps_dict = tps.as_dict()
+    if pair_mismatch:
+        # Never serialize a winner computed from mismatched token counters.
+        tps_dict["significant"] = False
+        tps_dict["verdict"] = "inconclusive — token sources differ per pair"
     if not a_tps and n_failed:
         log(f"[ab] no pairs survived: {n_failed} failed calls "
             f"(a pair counts only when both succeed) — see errors above")
@@ -409,7 +456,17 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
     return {
         "endpoint_a": endpoint_a, "endpoint_b": endpoint_b, "model": model,
         "token_sources": call_sources, "temperatures": call_temps,
-        "pairs": len(a_tps), "decode_tps": tps.as_dict(),
+        "sources_by_side": {"a": sources_a, "b": sources_b},
+        "attempted_calls": attempted, "failed_calls": failed,
+        "weighted": {
+            "a_tps": (wtok_a / wwall_a) if wwall_a > 0 else None,
+            "b_tps": (wtok_b / wwall_b) if wwall_b > 0 else None,
+            "pct_diff": ((wtok_b / wwall_b) / (wtok_a / wwall_a) - 1) * 100
+                        if wwall_a > 0 and wwall_b > 0 and wtok_a > 0 else None},
+        "temperatures_by_category": {c: sorted(set(v))
+                                       for c, v in temps_by_cat.items()},
+        "pairs": len(a_tps), "decode_tps": tps_dict,
+        "pair_source_mismatch": pair_mismatch,
         "gap_median": {**itl.as_dict(), "batched": batched},
         "conf": cfg.conf, "target_mde_pct": cfg.target_mde_pct,
         "paired_cv": paired_cv,

@@ -47,7 +47,7 @@ def test_run_effort(server, tmp_path, chats, capsys, config, flags, expected):
     else:
         assert all(body["reasoning_effort"] == expected for body in chats)
         assert f"requested reasoning effort: {expected}" in html
-        assert html.index(f"requested reasoning effort: {expected}") < html.index("cold prefix cache")
+        assert html.index(f"requested reasoning effort: {expected}") < html.index("intended cold")
         assert f"**requested reasoning effort**: {expected}" in markdown
 
 
@@ -166,3 +166,16 @@ def test_gallery_mismatch_catches_temperature_reassignment():
     chips = mismatch_chips(a, b)
     assert any("per-prompt temperature overrides" in c for c in chips), chips
     assert not any("per-prompt temperature" in c for c in mismatch_chips(a, a))
+
+
+def test_gallery_mismatch_flags_revision_and_tokenization():
+    from betterbench.gallery import mismatch_chips
+    a = {"corpus_version": "1", "config": {"unique_nonce": True},
+         "env": {"host": "h", "revision": "a" * 40},
+         "measurement": {"tokenization": "server_usage"}}
+    b = {"corpus_version": "1", "config": {"unique_nonce": True},
+         "env": {"host": "h", "revision": "b" * 40},
+         "measurement": {"tokenization": "local_fallback"}}
+    chips = mismatch_chips(a, b)
+    assert any("code revision" in c for c in chips), chips
+    assert any("tokenization" in c for c in chips), chips

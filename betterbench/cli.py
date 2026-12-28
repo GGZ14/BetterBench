@@ -350,6 +350,7 @@ def cmd_ab(args):
           "corpus_version": CORPUS_VERSION, "config": cfg.as_dict(),
           "env": env, **ab}
     ab["env"]["corpus_hash"] = corpus_content_hash(corpus)
+    ab["env"]["corpus_sources"] = [f"corpus:{c}" for c in corpus]
     ab["measurement"] = build_measurement(ab)
     for issue in validate_results(ab):
         print(f"warning: schema — {issue}")

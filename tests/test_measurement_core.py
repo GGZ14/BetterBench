@@ -158,9 +158,10 @@ def _envelope(**env_extra) -> dict:
            "endpoint": "http://x/v1", "model": "m",
            "hardware_source": "client_local",
            "revision": "0" * 40,
-           "corpus_hash": "a" * 64}
+           "corpus_hash": "a" * 64,
+           "corpus_sources": ["corpus:chat"]}
     env.update(env_extra)
-    return {"schema": 2, "betterbench_version": "x", "corpus_version": "1.0",
+    return {"schema": 3, "betterbench_version": "x", "corpus_version": "1.0",
             "config": {}, "env": env,
             "measurement": {"timing": "client_http_stream",
                             "tokenization": "server_usage",
@@ -248,11 +249,11 @@ def test_probe_unreachable_is_false_not_raise():
 
 
 def test_probe_falls_back_to_health_when_models_missing(server):
-    # The mock serves /v1/models; point at a base whose /models 404s and
-    # check the health fallback path is exercised without raising.
-    url = server()
+    # /v1/models 404s but origin /health answers: alive via the fallback.
+    url = server(models_404=True, health_200=True)
     p = probe_endpoint(url, timeout=2.0)
-    assert p["models"] == 200
+    assert p["models"] == 404
+    assert p["health"] == 200
     assert p["alive"] is True
 
 
@@ -385,14 +386,25 @@ def test_paired_ab_uses_per_prompt_temperature(monkeypatch):
     assert seen == [0.6, 0.6, 0.0, 0.0] or set(seen) == {0.0, 0.6}, seen
 
 
-def test_schema2_requires_measurement_even_without_single_stream():
+def test_schema_path_points_at_loadable_schema():
+    import json as _json
+    from betterbench.schema_check import schema_path
+    doc = _json.loads(schema_path().read_text())
+    enum = doc["properties"]["measurement"]["properties"]["tokenization"]["enum"]
+    assert "server_tokenize" not in enum
+    assert set(doc["properties"]["measurement"]["required"]) <= {
+        "timing", "tokenization", "comparability_caveat"}
+
+
+def test_schema3_requires_measurement_even_without_single_stream():
     from betterbench.schema_check import validate_results
-    base = {"schema": 2, "betterbench_version": "26.12.2.2",
+    base = {"schema": 3, "betterbench_version": "26.12.2.2",
             "corpus_version": "1.0", "config": {},
             "env": {"endpoint": "http://x/v1", "model": "m",
                     "timestamp": "2026-12-28T00:00:00Z",
                     "host": "h", "hardware_source": "client_local",
-                    "revision": "a" * 40, "corpus_hash": "b" * 64}}
+                    "revision": "a" * 40, "corpus_hash": "b" * 64,
+                    "corpus_sources": ["corpus:x"]}}
     prefill_only = {**base, "prefill": [{"target_depth": 2000}]}
     assert any("measurement block missing" in x for x in validate_results(prefill_only))
     with_m = {**prefill_only, "measurement": {"timing": "client_http_stream",
@@ -401,6 +413,10 @@ def test_schema2_requires_measurement_even_without_single_stream():
     assert validate_results(with_m) == []
     legacy = {"schema": 1, "corpus_version": "1.0", "prefill": [{"target_depth": 2000}]}
     assert not any("measurement block missing" in x for x in validate_results(legacy))
+    upstream2 = {**base, "schema": 2, "prefill": [{"target_depth": 2000}]}
+    upstream2["env"] = {**base["env"], "corpus_hash": "0123456789abcdef"}
+    assert not any("measurement block missing" in x or "corpus_hash" in x
+                   for x in validate_results(upstream2))
 
 
 def test_run_result_records_per_prompt_temperature(monkeypatch):
@@ -473,8 +489,13 @@ def test_git_revision_marks_dirty_tree():
 
     def fake(cmd, **kw):
         class R: pass
-        r = R(); r.stdout = ""
-        if "rev-parse" in cmd:
+        r = R(); r.stdout = ""; r.returncode = 0
+        if "--show-toplevel" in cmd:
+            from pathlib import Path as _P
+            r.stdout = str(_P.cwd()) + "\n"
+        elif "ls-files" in cmd:
+            r.stdout = "betterbench/env.py\n"
+        elif "rev-parse" in cmd:
             r.stdout = "a" * 40 + "\n"
         elif "status" in cmd:
             r.stdout = " M betterbench/report.py\n"
@@ -522,3 +543,82 @@ def test_paired_ab_provenance_counts_only_counted_pairs(monkeypatch):
     assert ab["pairs"] == 1
     assert ab["token_sources"] == ["server_usage", "server_usage"]
     assert ab["temperatures"] == [0.6, 0.6]
+
+
+def test_temperature_overrides_exclude_inherited_run_temperature():
+    from betterbench.report import temperature_overrides
+    results = {"single_stream": {"conv": [{"temperature": 0.6}],
+                                 "struct": [{"temperature": 0.0}]}}
+    assert temperature_overrides(results, {"temperature": 0.6}) == [0.0]
+    assert temperature_overrides(results, {"greedy": True}) == [0.6]
+
+
+def test_greedy_run_overrides_per_prompt_temperature(monkeypatch):
+    import asyncio
+    from betterbench import runner
+    from betterbench.client import RunResult
+    from betterbench.config import Config
+    from betterbench.corpus import Prompt
+
+    seen = []
+
+    async def fake(endpoint, model, msgs, **kw):
+        seen.append(kw["temperature"])
+        return RunResult(ok=True, category="conv", prompt_id="c",
+                         ttft_ms=1.0, prompt_tokens=10, completion_tokens=1)
+
+    monkeypatch.setattr(runner, "stream_chat", fake)
+    p = Prompt("c", "conv", "short", "medium", 1200,
+               [{"role": "user", "content": "a"}], 0.6)
+    asyncio.run(runner._one("http://x/v1", "m", p, Config(greedy=True),
+                            __import__("random").Random()))
+    assert seen == [0.0]
+
+
+def test_schema_json_conditional_gen3_and_enum_equality():
+    import json as _json
+    from betterbench.schema_check import schema_path
+    doc = _json.loads(schema_path().read_text())
+    enum = doc["properties"]["measurement"]["properties"]["tokenization"]["enum"]
+    assert set(enum) == {"server_usage", "local_fallback", "mixed", "unknown"}
+    assert "pattern" not in doc["properties"]["env"]["properties"]["corpus_hash"] \
+        or "anyOf" in doc["properties"]["env"]["properties"]["corpus_hash"]
+    assert "allOf" in doc
+
+
+def test_invalid_usage_counts_never_reach_aggregates():
+    """Bool/string usage counts fall back to chunk counts in every aggregate
+    path (no phantom 1-token run, no crash)."""
+    from betterbench.report import _category_row, cache_hits_by_phase
+    recs = [
+        {"ok": True, "token_source": "local_fallback", "completion_tokens": True,
+         "n_chunks": 101, "decode_wall_ms": 1000.0},
+        {"ok": True, "token_source": "local_fallback", "completion_tokens": "85",
+         "n_chunks": 101, "decode_wall_ms": 1000.0},
+    ]
+    row = _category_row("chat", recs)
+    assert row["decode_weighted"] == 100.0, row["decode_weighted"]
+    assert row["tokens"] == 202
+    mt = {"concurrency": [{"level": 2, "replay_ttft_ms": [10.0],
+                           "seed_cached_tokens": [500],
+                           "cached_tokens": [900, 900]}]}
+    assert cache_hits_by_phase(mt)["concurrency"] == 1
+
+
+def test_reasoning_only_run_counts_as_never_answered():
+    from betterbench.report import reasoning_rows
+    recs = [{"ok": True, "reasoning_source": "channel",
+             "reasoning_tokens_est": 300, "answer_tokens_est": 0,
+             "ttfa_ms": None, "truncated_in_reasoning": False}]
+    row = reasoning_rows({"single_stream": {"chat": recs}})[0]
+    assert row["never_answered"] == 1
+
+
+def test_run_gaps_ms_ignores_invalid_usage_counts():
+    from betterbench.report import run_gaps_ms
+    assert run_gaps_ms({"itl_ms": [10.0], "completion_tokens": "85",
+                        "n_chunks": 17}) == [10.0]
+    assert run_gaps_ms({"itl_ms": [10.0], "completion_tokens": True,
+                        "n_chunks": 17}) == [10.0]
+    assert run_gaps_ms({"itl_ms": [10.0], "completion_tokens": 85,
+                        "n_chunks": 17}) == [50.0]

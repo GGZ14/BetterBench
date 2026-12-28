@@ -25,7 +25,8 @@ import numpy as np
 
 from .html_report import _pretty_ts
 from .metrics import paired_compare
-from .report import (temperature_by_category, temperature_overrides,prefill_cache_state, combined_score, concurrency_rows, phases_present,
+from .report import (temperature_by_category,
+                     temperature_overrides,prefill_cache_state, combined_score, concurrency_rows, phases_present,
                      prefill_rows, report_is_batched, single_rows)
 
 
@@ -131,9 +132,10 @@ def run_manifest(e: RunEntry) -> dict:
              "corpus v" + str(res.get("corpus_version", "?"))]
     chips.append("greedy" if cfg.get("greedy")
                  else f"temp {cfg.get('temperature')}")
-    if temperature_overrides(res, cfg):
+    _overrides = temperature_overrides(res, cfg)
+    if _overrides:
         chips.append("per-prompt temperature overrides: " +
-                     ", ".join(str(t) for t in temperature_overrides(res, cfg)))
+                     ", ".join(str(x) for x in _overrides))
     if cfg.get("reasoning_effort") is not None:
         chips.append(f"requested reasoning effort: {cfg['reasoning_effort']}")
     if "unique_nonce" not in cfg:
@@ -143,8 +145,8 @@ def run_manifest(e: RunEntry) -> dict:
                      else "corpus prefix cache: warm")
     if res.get("prefill"):
         chips.append({"warm": "prefill: warm (deliberately cacheable)",
-                      "cold": "prefill: cold (fresh nonce per pass)",
-                      "legacy": "prefill: legacy pre-P3 (warmth not provable)"
+                      "cold": "prefill: intended cold (fresh nonce per pass)",
+                      "legacy": "prefill: legacy (warmth not provable)"
                       }[prefill_cache_state(cfg)])
     if cfg.get("concurrency_multiturn"):
         chips.append("multiturn concurrency")
@@ -238,6 +240,25 @@ def mismatch_chips(a: dict, b: dict) -> list[str]:
         vb = (b.get("config") or {}).get(field)
         if va != vb:
             chips.append(f"{label}: {_or_dash(va)} vs {_or_dash(vb)}")
+    for field, label in (("revision", "code revision"),
+                         ):
+        va = (a.get("env") or {}).get(field)
+        vb = (b.get("env") or {}).get(field)
+        if va != vb:
+            chips.append(f"{label}: {_or_dash(va)} vs {_or_dash(vb)}")
+    ca_hash_a = (a.get("env") or {}).get("corpus_hash")
+    ca_hash_b = (b.get("env") or {}).get("corpus_hash")
+    if ca_hash_a != ca_hash_b:
+        chips.append(f"corpus hash: {str(ca_hash_a)[:12] if ca_hash_a else '—'} "
+                     f"vs {str(ca_hash_b)[:12] if ca_hash_b else '—'}")
+    ta_tok = (a.get("measurement") or {}).get("tokenization")
+    tb_tok = (b.get("measurement") or {}).get("tokenization")
+    if ta_tok != tb_tok:
+        chips.append(f"tokenization: {_or_dash(ta_tok)} vs {_or_dash(tb_tok)}")
+    cka = (a.get("config") or {}).get("chat_template_kwargs")
+    ckb = (b.get("config") or {}).get("chat_template_kwargs")
+    if cka != ckb:
+        chips.append(f"chat_template_kwargs: {_or_dash(cka)} vs {_or_dash(ckb)}")
     ha = (a.get("env") or {}).get("host")
     hb = (b.get("env") or {}).get("host")
     if ha != hb:
