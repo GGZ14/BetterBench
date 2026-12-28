@@ -26,7 +26,9 @@ Prefill cost is a function of token count alone, so scrambled word order costs
 the server nothing it would not have spent on prose.
 
 `nonce=None` asks for the old byte-identical prompt — a cacheable prompt on
-purpose, for measuring a warm cache deliberately (`unique_nonce: false`).
+purpose, for measuring a warm cache deliberately. The runner selects it via
+`prefill_cacheable` (CLI `--prefill-cacheable`); `unique_nonce` only controls
+the decode corpus, not the prefill sweep.
 """
 from __future__ import annotations
 

@@ -250,3 +250,13 @@ def test_bursty_single_token_stream_renders_the_gap_view():
     assert "ITL" not in sections["tiles"]
     md = render_markdown(run)
     assert "update p99 (ms)" in md and "ITL 1% low" not in md
+
+
+def test_footer_keeps_combined_weights_when_provenance_warns():
+    """A provenance warning must not overwrite the combined-score weights."""
+    from betterbench.html_report import _footer
+    html = _footer({"corpus_version": "1"},
+                   {"corpus_hash": "a" * 64, "revision": ""},
+                   {"weights": {"code": 0.7, "prose": 0.3}})
+    assert "Combined-score weights" in html and "code 0.7" in html
+    assert "Provenance warning" in html

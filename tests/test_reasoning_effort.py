@@ -78,7 +78,7 @@ def test_gallery_and_pair_effort(tmp_path):
     # HTML header keeps the two prefix-cache chips adjacent when cache hits occur.
     cached_html = render_html(disabled)
     assert (cached_html.index("requested reasoning effort: none")
-            < cached_html.index("cold prefix cache (nonce)")
+            < cached_html.index("corpus prefix cache: cold (nonce)")
             < cached_html.index("2 from server prefix cache"))
 
     gallery = render_gallery(tmp_path)

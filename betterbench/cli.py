@@ -179,6 +179,7 @@ def cmd_run(args):
         "cache_reply_max_tokens": args.cache_reply_tokens,
         "concurrency_multiturn": args.concurrency_multiturn or None,
         "unique_nonce": args.unique_nonce,
+        "prefill_cacheable": args.prefill_cacheable or None,
         "chat_template_kwargs": args.chat_template_kwargs,
         **_phase_overrides(args),
     })
@@ -468,6 +469,11 @@ def main(argv=None):
     r.add_argument("--max-model-len", type=int,
                    help="model context window in tokens; overrides auto-detection. "
                         "Prefill depths that don't fit are skipped instead of erroring.")
+    r.add_argument("--prefill-cacheable", action="store_true",
+                   help="deliberately send the byte-identical prefill prompt every "
+                        "pass, to measure a warm prefix cache. By default each "
+                        "prefill pass carries a fresh nonce (even with "
+                        "--no-unique-nonce, which only affects the decode corpus).")
     r.add_argument("--api-key", default=None,
                    help="sent as 'Authorization: Bearer KEY' to the endpoint "
                         "(or $BETTERBENCH_API_KEY); used on the wire only, "

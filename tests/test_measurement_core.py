@@ -1,7 +1,6 @@
-"""P1/P2 regression tests: measurement core and provenance.
+"""Measurement core and provenance regression tests.
 
-Covers the review findings from BETTERBENCH-FINAL-REVIEW.md that apply to this
-tree: token-weighted decode aggregate + end-to-end wall value, per-run
+Covers token-weighted decode aggregate + end-to-end wall value, per-run
 token_source, the measurement block, probe/discovery fallback, provenance
 labels and warnings, the results schema check, and old-envelope compatibility.
 No GPU, no network: the mock server fixture and direct unit calls only.
@@ -109,6 +108,48 @@ def test_build_measurement_counts_and_caveat():
     only_fb = build_measurement({"single_stream": {"code": [
         _rec(10, 100.0, token_source="local_fallback")]}})
     assert only_fb["tokenization"] == "local_fallback"
+
+
+def test_build_measurement_counts_sweep_only_runs():
+    """A --prefill-only run has no single_stream runs: its token sources must
+    still be known instead of silently reporting `tokenization: unknown`."""
+    results = {"prefill": [{"target_depth": 2000, "token_sources":
+                            ["server_usage"] * 10}],
+               "concurrency": [{"level": 1, "token_sources":
+                                ["server_usage", "local_fallback"]}]}
+    m = build_measurement(results)
+    assert m["tokenization"] == "mixed"
+    assert m["token_source_runs"] == {"server_usage": 11, "local_fallback": 1}
+
+
+def test_prefill_sweep_serializes_token_sources_and_aligned_share(monkeypatch):
+    """End-to-end from runner to measurement block, not handcrafted rows."""
+    import asyncio
+    from betterbench import runner
+    from betterbench.client import RunResult
+    from betterbench.config import Config
+
+    async def capture(endpoint, model, msgs, **kw):
+        r = RunResult(ok=True, category="prefill", prompt_id="pp",
+                      ttft_ms=1.0, prompt_tokens=100, completion_tokens=1,
+                      cached_tokens=75 if len(sent) == 1 else None)
+        r.token_source = "server_usage"
+        return r
+
+    sent = []
+    orig = capture
+
+    async def counted(endpoint, model, msgs, **kw):
+        sent.append(msgs)
+        return await orig(endpoint, model, msgs, **kw)
+
+    monkeypatch.setattr(runner, "stream_chat", counted)
+    rows = asyncio.run(runner.prefill_sweep("http://x/v1", "m",
+                       Config(prefill_depths=[200], prefill_runs=2,
+                              prefill_warmup=0), log=lambda *a: None))
+    assert rows[0]["token_sources"] == ["server_usage", "server_usage"]
+    assert rows[0]["cached_share"] == [0.75]
+    assert build_measurement({"prefill": rows})["tokenization"] == "server_usage"
 
 
 def _envelope(**env_extra) -> dict:
@@ -235,3 +276,13 @@ def test_run_writes_measurement_and_provenance(server, tmp_path, monkeypatch,
     assert any(r.get("token_source") == "server_usage"
                for recs in results["single_stream"].values() for r in recs)
     assert validate_results(results) == []
+
+
+def test_unknown_token_source_makes_tokenization_unknown():
+    """An unrecorded token source next to known ones must not be headlined
+    as 'mixed' (which overstates provenance tracking)."""
+    results = {"prefill": [{"target_depth": 2000,
+                            "token_sources": ["server_usage", "unknown"]}]}
+    m = build_measurement(results)
+    assert m["tokenization"] == "unknown"
+    assert m["token_source_runs"] == {"server_usage": 1, "unknown": 1}

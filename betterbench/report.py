@@ -278,11 +278,21 @@ def prefill_rows(results: dict) -> list[dict]:
         pt = summarize(d.get("prompt_tokens", []))
         td = summarize(d.get("ttft_ms", []))
         pp = summarize(d.get("pp_tps", []), rate_like=True)
+        # Prefer the runner's per-run share (aligned by run). For old files that
+        # predate `cached_share`, zip only when both filtered series have the
+        # same length; otherwise leave the share unknown instead of mispairing.
+        shares = d.get("cached_share")
+        if shares is None:
+            ct, pt_list = d.get("cached_tokens", []), d.get("prompt_tokens", [])
+            shares = [c / p for c, p in zip(ct, pt_list) if p] if len(ct) == len(pt_list) else []
+        sh = summarize(shares)
         rows.append({
             "target_depth": d["target_depth"], "skipped": False,
             "prompt_tokens_med": pt.median, "ttft_p50": td.median,
             "pp_low1": pp.low_1pct, "pp_med": pp.median, "pp_p99": pp.p99,
             "pp_n": pp.n,
+            "cached_share_med": sh.median if sh.n else None,
+            "cacheable": d.get("cacheable"),   # None = legacy pre-P3 result
             "pp_tail_ok": enough_samples_for_percentile(pp.n, 99),
         })
     return rows
@@ -381,6 +391,13 @@ def build_measurement(results: dict) -> dict:
             if r.get("ok"):
                 ts = r.get("token_source") or "unknown"
                 counts[ts] = counts.get(ts, 0) + 1
+    # Prefill-only and concurrency-only runs have no single_stream runs; their
+    # per-call token sources are recorded alongside each sweep row so the
+    # measurement block still says where the token counts came from.
+    for key in ("prefill", "concurrency"):
+        for row in results.get(key, []):
+            for ts in row.get("token_sources", []):
+                counts[ts] = counts.get(ts, 0) + 1
     if not counts:
         tokenization = "unknown"
     elif set(counts) == {"server_usage"}:
@@ -389,6 +406,10 @@ def build_measurement(results: dict) -> dict:
         tokenization = "local_fallback"
     elif set(counts) <= {"server_usage", "local_fallback"}:
         tokenization = "mixed"
+    elif "unknown" in counts:
+        # Any unrecorded token source makes the headline unknown; "mixed"
+        # would overstate how well the rates are provenance-tracked.
+        tokenization = "unknown"
     else:
         tokenization = "mixed"
     return {
@@ -434,7 +455,21 @@ def render_markdown(results: dict) -> str:
     # concurrency-only run it would be a number nothing was measured with.
     if results.get("single_stream"):
         bits.append(f"**passes/cat**: {cfg.get('runs_per_category')}")
-    bits.append(f"prefix-cache: {'cold (nonce)' if cfg.get('unique_nonce') else 'warm'}")
+    bits.append(f"corpus prefix-cache: {'cold (nonce)' if cfg.get('unique_nonce') else 'warm'}")
+    if cfg.get("prefill_cacheable"):
+        # Deliberately warm: never call this cold. The cache-hit warning below
+        # still applies, and the prefill table caption says warm as well.
+        bits.append("**prefill**: warm (deliberately cacheable — prefix-cache "
+                    "reuse is the measurement target)")
+    elif "prefill_cacheable" not in cfg:
+        # Pre-P3 results predate the field. With unique_nonce=false (or an
+        # absent/empty config) the prefill prompts were byte-identical, so
+        # warmth cannot be proven and "cold" would be a false claim.
+        bits.append("**prefill**: legacy pre-P3 run (warmth not provable; with "
+                    "unique_nonce=false the corpus nonce also applied to "
+                    "prefill — prefix-cache hits possible)")
+    else:
+        bits.append("**prefill**: cold (fresh nonce per pass, independent of the corpus nonce)")
     hits = cache_hits(results)
     if hits:
         bits.append(f"**⚠️ {hits} requests served from the server's prefix cache — "
@@ -578,17 +613,33 @@ def render_markdown(results: dict) -> str:
     if prefill:
         L.append("## Prompt processing (prefill) sweep\n")
         L.append("Prefill throughput = prompt tokens ÷ TTFT, at increasing input depth "
-                 "(tiny decode, cold prefix cache). PP t/s columns: 1% low / median / 99% high.\n")
-        L.append("| target depth | prompt tokens (med) | TTFT p50 (ms) | PP t/s 1% low | PP t/s median | PP t/s 99% high |")
-        L.append("|--:|--:|--:|--:|--:|--:|")
+                 "(tiny decode). PP t/s columns: 1% low / median / 99% high. "
+                 "`prefix-cache hit` is the share of prompt tokens the server served "
+                 "from its prefix cache — a high share means the row times cache "
+                 "lookups, not prompt processing.\n")
+        L.append("| target depth | prompt tokens (med) | TTFT p50 (ms) | PP t/s 1% low | PP t/s median | PP t/s 99% high | prefix-cache hit (med) |")
+        L.append("|--:|--:|--:|--:|--:|--:|--:|")
+        hot: list[tuple[int, float]] = []
         for d in prefill_rows(results):
             if d["skipped"]:
-                L.append(f"| {d['target_depth']} | — | — | — | _skipped_ | — |")
+                L.append(f"| {d['target_depth']} | — | — | — | _skipped_ | — | — |")
                 continue
             pt_med = f"{d['prompt_tokens_med']:.0f}" if d["prompt_tokens_med"] is not None else "—"
+            share = d["cached_share_med"]
+            share_txt = "—" if share is None else f"{share * 100:.0f}%"
+            if share is not None and share >= 0.5 and d["cacheable"] is not True:
+                hot.append((d["target_depth"], share))
             L.append(f"| {d['target_depth']} | {pt_med} | {_fmt(d['ttft_p50'])} | "
                      f"{_gate(d['pp_low1'], d['pp_tail_ok'])} | {_fmt(d['pp_med'])} | "
-                     f"{_gate(d['pp_p99'], d['pp_tail_ok'])} |")
+                     f"{_gate(d['pp_p99'], d['pp_tail_ok'])} | {share_txt} |")
+        if hot:
+            depths = ", ".join(f"~{d}" for d, _ in hot)
+            L.append(f"\n*⚠️ At {depths} tokens the server reported ≥50% of prompt "
+                     f"tokens as prefix-cache hits: those rows measure cache reuse, "
+                     f"not prompt processing. Each pass should already carry a fresh "
+                     f"nonce (only `--prefill-cacheable` sends a cacheable prompt); "
+                     f"a persistent KV tier (RAM/SSD) can still serve a warm prefix "
+                     f"across passes.*")
         skipped = [str(d["target_depth"]) for d in prefill if d.get("skipped")]
         if skipped:
             ctx = results.get("env", {}).get("max_model_len")

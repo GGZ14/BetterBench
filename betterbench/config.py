@@ -42,6 +42,11 @@ class Config:
     prefill_warmup: int = 2
     prefill_max_tokens: int = 16     # keep decode tiny so TTFT is dominated by prefill
     prefill_ctx_margin: int = 256    # headroom (chat template/system tokens) when ctx-checking
+    # Deliberate exception: send the byte-identical prefill prompt every pass,
+    # to measure a warm prefix cache on purpose. Default False: the sweep is a
+    # prompt-processing measurement and stays honest even with --no-unique-nonce,
+    # which only decorates the decode corpus.
+    prefill_cacheable: bool = False
 
     # multi-turn prefix-cache sweep (opt-in: it deliberately warms the cache,
     # and runs last so the nonce'd phases cannot inherit its prefixes)

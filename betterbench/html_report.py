@@ -69,12 +69,21 @@ def _pretty_ts(raw: str) -> str:
 # --------------------------------------------------------------------------- #
 def _header(results, cfg, env, data=None) -> str:
     sampling = "greedy" if cfg.get("greedy") else f"temp {cfg.get('temperature')}"
-    cache = "cold prefix cache (nonce)" if cfg.get("unique_nonce") else "warm prefix cache"
+    cache = ("corpus prefix cache: cold (nonce)" if cfg.get("unique_nonce")
+             else "corpus prefix cache: warm")
     chips = [
         _chip(f'<code>{_esc(env.get("endpoint", "?"))}</code>'),
         _chip(f'corpus v{_esc(results.get("corpus_version", "?"))}'),
         _chip(_esc(cache)),
     ]
+    if results.get("prefill"):
+        if cfg.get("prefill_cacheable"):
+            pre = "prefill: warm (deliberately cacheable)"
+        elif "prefill_cacheable" not in cfg:
+            pre = "prefill: legacy pre-P3 (warmth not provable)"
+        else:
+            pre = "prefill: cold (fresh nonce per pass)"
+        chips.append(_chip(_esc(pre)))
     if cfg.get("greedy") or cfg.get("temperature") is not None:
         chips.insert(2, _chip(_esc(sampling)))
     if cfg.get("reasoning_effort") is not None:
@@ -317,7 +326,8 @@ def _reasoning_table(rrows) -> list[str]:
 
 
 def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
-            mt=(), cache_meta=None) -> list | str:
+            mt=(), cache_meta=None, cfg=None) -> list | str:
+    cfg = cfg or {}
     passes = passes or {}
     dpass = passes.get("decode") or [[] for _ in rows]
     cpass = passes.get("conc") or [[] for _ in conc]
@@ -387,8 +397,14 @@ def _tables(rows, conc, pre, env, batched=False, rrows=(), passes=None,
                              _gate(d["pp_low1"], d["pp_tail_ok"]), _fmt(d["pp_med"]),
                              _gate(d["pp_p99"], d["pp_tail_ok"]),
                              _spread(pp, pdom, 0, what="samples")])
+        if cfg.get("prefill_cacheable"):
+            pre_title = "Prefill sweep · warm (deliberately cacheable)"
+        elif "prefill_cacheable" not in cfg:
+            pre_title = "Prefill sweep · legacy pre-P3 (warmth not provable)"
+        else:
+            pre_title = "Prefill sweep · cold prefix cache"
         out.append(_table(
-            "Prefill sweep · cold prefix cache",
+            pre_title,
             ["target depth", "prompt tok med", "TTFT p50", "PP 1% low", "PP median", "PP 99% high",
              "spread"],
             body))
@@ -616,7 +632,7 @@ def render_sections(results: dict) -> dict:
         "tiles": _tiles(comb, conc, data),
         "figures": figures,
         "tables": _tables(rows, conc, pre, env, batched, rrows, passes, mtrows,
-                          results.get("cache") or None),
+                          results.get("cache") or None, cfg),
         "footer": _footer(results, env, cfg),
         "data": data,
     }
@@ -654,8 +670,8 @@ def _footer(results, env, cfg) -> str:
         bits.append(f"Timing <code>{_esc(str(m.get('timing', '?')))}</code>, "
                     f"tokenization <code>{_esc(str(m.get('tokenization', '?')))}</code> "
                     f"— {_esc(str(m.get('comparability_caveat', '')))}")
-    for w in provenance_warnings(results):
-        bits.append(f"<strong>Provenance warning:</strong> {_esc(w)}.")
+    for warning in provenance_warnings(results):
+        bits.append(f"<strong>Provenance warning:</strong> {_esc(warning)}.")
     if w:
         bits.append(f"Combined-score weights — {_esc(w)}.")
     bits.append("Results are only comparable within a corpus version.")
