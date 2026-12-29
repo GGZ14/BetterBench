@@ -577,7 +577,8 @@ def build_measurement(results: dict) -> dict:
         "comparability_caveat": (
             "Timings are client-side wall clock around the HTTP stream (network "
             "and client parsing included); token counts come from server usage, "
-            "an optional server /tokenize probe, or chunk counting. Rates are "
+            "an optional server count_tokens or /tokenize probe, or chunk "
+            "counting. Rates are "
             "not comparable across runs with different token_source mixes, "
             "chunking modes, or prefix-cache states."),
     }

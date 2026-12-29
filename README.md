@@ -25,9 +25,12 @@ uncommitted changes). The hash covers loaded corpus content and, for active
 synthetic phases, versioned prefill/multiturn source descriptors (cache and
 multiturn concurrency are separate); random nonces and server-generated replies
 are excluded. Completion-token counts fall back to streamed chunks
-(`local_fallback`) when usage is unusable; an optional origin-root `/tokenize`
-probe can supply missing `prompt_tokens` using the original chat messages and
-is labelled `server_tokenize` (`mixed` when completion tokens also fell back).
+(`local_fallback`) when usage is unusable; an optional server-side prompt-count
+probe can supply missing `prompt_tokens`. It prefers `/v1/messages/count_tokens`
+with the original chat messages; on Basalt/Anthropic-compatible endpoints this
+matches chat usage. It falls back to origin-root `/tokenize` for compatibility;
+both are labelled `server_tokenize` (`mixed` when completion tokens also fell
+back).
 Schema ≤2 envelopes remain readable; their short hashes and
 missing measurement blocks render as legacy/unknown rather than as proven
 values. Schema-3 hashes from old synthetic-phase runs were corpus-only and are

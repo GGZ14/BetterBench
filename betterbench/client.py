@@ -69,13 +69,17 @@ EXACT_REASONING_SOURCE = "usage.completion_tokens_details.reasoning_tokens"
 # off the socket together.
 DELIVERY_GAP_MS = 1.0
 
-# Optional /tokenize capability and per-prompt counts, cached per endpoint/model
-# and authentication session. The lock also prevents concurrent fallback calls
-# from probing an unsupported endpoint once per worker thread.
+# Optional server-side prompt counting, cached per endpoint/model and
+# authentication session. The historical _TOKENIZE_CACHE name covers both
+# routes. On Basalt/Anthropic-compatible endpoints count_tokens is preferred
+# because its message semantics match chat usage; /tokenize remains a fallback.
+# The lock also prevents concurrent fallback calls from probing an unsupported
+# endpoint once per worker thread.
 _TOKENIZE_CACHE: dict[tuple[str, str, str | None], dict] = {}
 _TOKENIZE_CACHE_LOCK = threading.Lock()
 _PERMANENT_TOKENIZE_STATUSES = {404, 405, 501}
 _TOKENIZE_PROBE_STATUS = threading.local()
+_COUNT_TOKENS_PROBE_STATUS = threading.local()
 
 
 def delivery_gaps(gaps_ms: list[float]) -> list[float]:
@@ -708,13 +712,16 @@ def probe_tokenize(base_url: str, model: str, prompt: str, *,
                    timeout: float = 5.0, api_key: str | None = None,
                    messages: list[dict] | None = None,
                    extra_body: dict | None = None) -> int | None:
-    """Optional origin-root ``POST /tokenize`` probe; never raises.
+    """Optional origin-root ``POST /tokenize`` compatibility probe; never raises.
 
-    With ``messages``, the server applies its chat template just as it does for
-    chat completion. Direct callers can instead supply raw ``prompt`` text.
-    Both token lists and the numeric ``count`` response are accepted. A missing
-    route, authentication failure, invalid JSON, or an unexpected response shape
-    is deliberately indistinguishable from an unavailable optional feature.
+    With ``messages``, servers that support this variant apply their chat
+    template. Direct callers can instead supply raw ``prompt`` text. Basalt
+    accepts only ``content`` here and its content semantics can differ from chat
+    usage, so the message-based fallback in ``_tokenize_prompt_count`` prefers
+    ``count_tokens`` first. Both token lists and the numeric ``count`` response
+    are accepted. A missing route, authentication failure, invalid JSON, or an
+    unexpected response shape is deliberately indistinguishable from an
+    unavailable optional feature.
     """
     _TOKENIZE_PROBE_STATUS.permanent = False
     u = urllib.parse.urlparse(base_url)
@@ -735,7 +742,12 @@ def probe_tokenize(base_url: str, model: str, prompt: str, *,
         conn.request("POST", u.path, payload, headers)
         resp = conn.getresponse()
         if resp.status != 200:
-            _TOKENIZE_PROBE_STATUS.permanent = resp.status in _PERMANENT_TOKENIZE_STATUSES
+            # A messages-based 400 means this server does not support that
+            # request shape (Basalt requires content). Do not retry it forever;
+            # direct prompt/content callers keep the transient-error policy.
+            _TOKENIZE_PROBE_STATUS.permanent = (
+                resp.status in _PERMANENT_TOKENIZE_STATUSES
+                or (resp.status == 400 and messages is not None))
             return None
         obj = json.loads(resp.read().decode("utf-8", "replace"))
         if not isinstance(obj, dict):
@@ -762,10 +774,76 @@ def probe_tokenize(base_url: str, model: str, prompt: str, *,
     return None
 
 
+def probe_count_tokens(base_url: str, model: str, messages: list[dict], *,
+                       timeout: float = 5.0, api_key: str | None = None,
+                       extra_body: dict | None = None) -> int | None:
+    """Optional ``POST {base}/messages/count_tokens`` probe; never raises.
+
+    The original chat messages are sent unchanged, together with the
+    template-affecting options used for the completion request. On Basalt and
+    Anthropic-compatible endpoints, ``input_tokens`` includes the chat template
+    and special tokens and is the same prompt population as
+    ``usage.prompt_tokens``; no equivalent semantics are assumed for other
+    servers. A missing route, authentication failure, invalid JSON, or an
+    unexpected response shape means that this optional probe is unavailable,
+    not that the prompt contains zero tokens.
+    """
+    _COUNT_TOKENS_PROBE_STATUS.permanent = False
+    u = urllib.parse.urlparse(base_url)
+    if u.scheme not in ("http", "https") or not u.netloc:
+        return None
+    path = u.path.rstrip("/") + "/messages/count_tokens"
+    if u.query:
+        path += "?" + u.query
+    ConnCls = (http.client.HTTPSConnection if u.scheme == "https"
+               else http.client.HTTPConnection)
+    conn = None
+    try:
+        conn = ConnCls(u.hostname, u.port or (443 if u.scheme == "https" else 80),
+                       timeout=timeout)
+        payload = _tokenize_request(model, messages, _tokenize_prompt(messages),
+                                    extra_body)
+        payload["max_tokens"] = 1
+        headers = {**_json_headers(api_key), "Content-Type": "application/json"}
+        conn.request("POST", path, json.dumps(payload, ensure_ascii=False), headers)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            _COUNT_TOKENS_PROBE_STATUS.permanent = (
+                resp.status in _PERMANENT_TOKENIZE_STATUSES)
+            return None
+        obj = json.loads(resp.read().decode("utf-8", "replace"))
+        if not isinstance(obj, dict):
+            return None
+        count = obj.get("input_tokens")
+        # JSON decoders may represent an integral token count as 24.0.
+        if isinstance(count, float) and count.is_integer():
+            count = int(count)
+        if (isinstance(count, int) and not isinstance(count, bool)
+                and count >= 0):
+            return count
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return None
+
+
 def _tokenize_prompt_count(base_url: str, model: str, messages: list[dict],
                            api_key: str | None, timeout: float = 5.0,
                            extra_body: dict | None = None) -> int | None:
-    """Cached optional tokenization fallback for one endpoint/model session."""
+    """Cached optional server-side prompt count for one endpoint/model session.
+
+    Prefer ``count_tokens`` with the original messages. If that route is
+    unavailable, try the existing ``/tokenize`` compatibility probe. Route
+    availability is cached separately: a permanent count_tokens 404 must not
+    hide a working /tokenize route. Fallback counts are cached only after a
+    permanent count_tokens 404/405/501; a transient count failure leaves the
+    request uncached so the next identical request retries count_tokens.
+    """
     prompt = _tokenize_prompt(messages)
     request = _tokenize_request(model, messages, prompt, extra_body)
     request_key = hashlib.sha256(json.dumps(
@@ -778,25 +856,49 @@ def _tokenize_prompt_count(base_url: str, model: str, messages: list[dict],
             return state["counts"][request_key]
         if state is not None and not state["supported"]:
             return None
-        # Do not inherit a permanent status from an earlier probe when a
-        # caller replaces probe_tokenize (for example in a test double).
-        _TOKENIZE_PROBE_STATUS.permanent = False
-        count = probe_tokenize(base_url, model, prompt, timeout=timeout,
-                               api_key=api_key, messages=messages,
-                               extra_body=extra_body)
-        permanent = bool(getattr(_TOKENIZE_PROBE_STATUS, "permanent", False))
         if state is None:
-            # A transient failure is not a capability decision: leave no
-            # negative entry so the next request retries the probe.
-            if count is None and not permanent:
-                return None
-            state = {"supported": not permanent, "counts": {}}
+            state = {"supported": True, "counts": {},
+                     "count_supported": None, "tokenize_supported": None}
             _TOKENIZE_CACHE[key] = state
-        if count is not None:
-            state["supported"] = True
+
+        count = None
+        count_from_tokenize = False
+        count_permanent_unsupported = state.get("count_supported") is False
+        if state.get("count_supported") is not False:
+            # Do not inherit a permanent status from an earlier probe when a
+            # caller replaces either probe (for example in a test double).
+            _COUNT_TOKENS_PROBE_STATUS.permanent = False
+            count = probe_count_tokens(base_url, model, messages,
+                                       timeout=timeout, api_key=api_key,
+                                       extra_body=extra_body)
+            if count is not None:
+                state["count_supported"] = True
+            elif getattr(_COUNT_TOKENS_PROBE_STATUS, "permanent", False):
+                state["count_supported"] = False
+                count_permanent_unsupported = True
+
+        if count is None and state.get("tokenize_supported") is not False:
+            count_from_tokenize = True
+            _TOKENIZE_PROBE_STATUS.permanent = False
+            count = probe_tokenize(base_url, model, prompt, timeout=timeout,
+                                   api_key=api_key, messages=messages,
+                                   extra_body=extra_body)
+            if count is not None:
+                state["tokenize_supported"] = True
+            elif getattr(_TOKENIZE_PROBE_STATUS, "permanent", False):
+                state["tokenize_supported"] = False
+
+        # ``supported`` is a negative-cache marker only when both routes have
+        # definitively failed. Unknown/transient states remain retryable.
+        state["supported"] = not (
+            state.get("count_supported") is False
+            and state.get("tokenize_supported") is False)
+        # A fallback count is reusable only after count_tokens has definitively
+        # failed. After a transient count failure, leave request_key uncached so
+        # the next identical request retries count_tokens first.
+        if count is not None and (
+                not count_from_tokenize or count_permanent_unsupported):
             state["counts"][request_key] = count
-        elif permanent:
-            state["supported"] = False
         return count
 
 

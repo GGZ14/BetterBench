@@ -84,6 +84,28 @@ def test_tokenize_fallback_uses_prompt_count_and_cache(server, monkeypatch, fiel
     assert len(calls) == 1       # capability and prompt count are cached
 
 
+def test_count_404_permanent_uses_tokenize_for_each_prompt(server, monkeypatch):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    # count_tokens is absent (404); /tokenize remains available.
+    url = server(no_prompt_tokens=True, count_tokens=None, tokenize_tokens=3)
+    calls = []
+    original = client.probe_tokenize
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(client, "probe_tokenize", counted)
+    first = [{"role": "user", "content": "hello"}]
+    second = [{"role": "user", "content": "world"}]
+    assert client._tokenize_prompt_count(url, "mock", first, None) == 3
+    assert client._tokenize_prompt_count(url, "mock", second, None) == 3
+    assert client._tokenize_prompt_count(url, "mock", first, None) == 3
+    assert len(calls) == 2       # one fallback count per distinct request
+
+
 def test_missing_tokenize_route_is_optional_and_cached(server, monkeypatch):
     import betterbench.client as client
     with client._TOKENIZE_CACHE_LOCK:
@@ -104,6 +126,35 @@ def test_missing_tokenize_route_is_optional_and_cached(server, monkeypatch):
     assert first.prompt_tokens is None
     assert first.token_source == "local_fallback"
     assert len(calls) == 1       # unsupported capability is cached too
+
+
+def test_tokenize_messages_400_is_permanent(server, monkeypatch):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    # Basalt-like content-only /tokenize: messages are rejected with 400.
+    url = server(no_prompt_tokens=True, tokenize_tokens=3,
+                 tokenize_content_only=True)
+    count_calls = []
+    tokenize_calls = []
+    original_count = client.probe_count_tokens
+    original_tokenize = client.probe_tokenize
+
+    def counted_count(*args, **kwargs):
+        count_calls.append(args)
+        return original_count(*args, **kwargs)
+
+    def counted_tokenize(*args, **kwargs):
+        tokenize_calls.append(args)
+        return original_tokenize(*args, **kwargs)
+
+    monkeypatch.setattr(client, "probe_count_tokens", counted_count)
+    monkeypatch.setattr(client, "probe_tokenize", counted_tokenize)
+    messages = [{"role": "user", "content": "hello"}]
+    for _ in range(2):
+        assert client._tokenize_prompt_count(url, "mock", messages, None) is None
+    assert len(count_calls) == 1
+    assert len(tokenize_calls) == 1       # the messages-based 400 is not retried
 
 
 def test_tokenize_connection_error_is_retried(monkeypatch):
@@ -178,37 +229,23 @@ def test_tokenize_positive_count_survives_later_permanent_probe(monkeypatch):
     import betterbench.client as client
     with client._TOKENIZE_CACHE_LOCK:
         client._TOKENIZE_CACHE.clear()
-    responses = iter((200, 404))
-    calls = []
+    count_calls = []
+    tokenize_calls = []
 
-    class Response:
-        def __init__(self, status):
-            self.status = status
+    def count(*args, **kwargs):
+        count_calls.append(args)
+        if len(count_calls) == 1:
+            return 7
+        client._COUNT_TOKENS_PROBE_STATUS.permanent = True
+        return None
 
-        def read(self):
-            return b'{"count": 7}'
+    def tokenize(*args, **kwargs):
+        tokenize_calls.append(args)
+        client._TOKENIZE_PROBE_STATUS.permanent = True
+        return None
 
-    class Connection:
-        def __init__(self, host, port, timeout):
-            pass
-
-        def request(self, method, path, payload, headers):
-            pass
-
-        def getresponse(self):
-            return Response(next(responses))
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(client.http.client, "HTTPConnection", Connection)
-    original = client.probe_tokenize
-
-    def counted(*args, **kwargs):
-        calls.append(args)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(client, "probe_tokenize", counted)
+    monkeypatch.setattr(client, "probe_count_tokens", count)
+    monkeypatch.setattr(client, "probe_tokenize", tokenize)
     first_messages = [{"role": "user", "content": "hello"}]
     second_messages = [{"role": "user", "content": "world"}]
     assert client._tokenize_prompt_count(
@@ -217,7 +254,34 @@ def test_tokenize_positive_count_survives_later_permanent_probe(monkeypatch):
         "http://example.test:8123/v1", "mock", second_messages, None) is None
     assert client._tokenize_prompt_count(
         "http://example.test:8123/v1", "mock", first_messages, None) == 7
-    assert len(calls) == 2
+    assert len(count_calls) == 2
+    assert len(tokenize_calls) == 1
+
+
+def test_transient_count_failure_does_not_cache_tokenize_fallback(monkeypatch):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    count_calls = []
+    tokenize_calls = []
+
+    def count(*args, **kwargs):
+        count_calls.append(args)
+        return None if len(count_calls) == 1 else 9
+
+    def tokenize(*args, **kwargs):
+        tokenize_calls.append(args)
+        return 3
+
+    monkeypatch.setattr(client, "probe_count_tokens", count)
+    monkeypatch.setattr(client, "probe_tokenize", tokenize)
+    messages = [{"role": "user", "content": "hello"}]
+    url = "http://example.test:8123/v1"
+    assert client._tokenize_prompt_count(url, "mock", messages, None) == 3
+    # The first fallback result was not cached: count_tokens gets a second chance.
+    assert client._tokenize_prompt_count(url, "mock", messages, None) == 9
+    assert len(count_calls) == 2
+    assert len(tokenize_calls) == 1
 
 
 def test_tokenize_probe_uses_origin_chat_messages_and_count(monkeypatch):
@@ -256,6 +320,72 @@ def test_tokenize_probe_uses_origin_chat_messages_and_count(monkeypatch):
     assert body["messages"] == messages
     assert body["chat_template_kwargs"] == {"enable_thinking": False}
     assert "prompt" not in body
+
+
+@pytest.mark.parametrize("response_body", [
+    b'{"input_tokens": 24}',
+    b'{"input_tokens": 24.0}',
+])
+def test_count_tokens_probe_uses_messages_options_and_input_tokens(
+        monkeypatch, response_body):
+    import betterbench.client as client
+    calls = []
+
+    class Response:
+        status = 200
+
+        def read(self):
+            return response_body
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            pass
+
+        def request(self, method, path, payload, headers):
+            calls.append((method, path, payload, headers))
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client.http.client, "HTTPConnection", Connection)
+    messages = [{"role": "user", "content": "Literal <s> and [INST] text"}]
+    count = client.probe_count_tokens(
+        "http://example.test:8123/v1", "mock", messages,
+        extra_body={"reasoning_effort": "none",
+                    "chat_template_kwargs": {"enable_thinking": False}},
+        api_key="test-key")
+    assert count == 24
+    method, path, payload, headers = calls[0]
+    body = json.loads(payload)
+    assert (method, path) == ("POST", "/v1/messages/count_tokens")
+    assert body["messages"] == messages
+    assert body["max_tokens"] == 1
+    assert body["reasoning_effort"] == "none"
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "prompt" not in body
+    assert headers["Authorization"] == "Bearer test-key"
+
+
+def test_stream_count_tokens_fallback_prefers_count_route(server, monkeypatch):
+    import betterbench.client as client
+    with client._TOKENIZE_CACHE_LOCK:
+        client._TOKENIZE_CACHE.clear()
+    url = server(no_prompt_tokens=True, count_tokens=24, tokenize_tokens=3)
+
+    def unexpected_tokenize(*args, **kwargs):
+        pytest.fail("count_tokens must take precedence over /tokenize")
+
+    monkeypatch.setattr(client, "probe_tokenize", unexpected_tokenize)
+    res = stream_chat_sync(
+        url, "mock", [{"role": "user", "content": "Literal <s> and [INST] text"}],
+        max_tokens=1, temperature=0.0)
+    assert res.ok
+    assert res.prompt_tokens == 24
+    assert res.prompt_token_source == "server_tokenize"
+    assert res.completion_tokens == 1
 
 
 def test_tokenize_with_chunk_completion_marks_mixed(server):

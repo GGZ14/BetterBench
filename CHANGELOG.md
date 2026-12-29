@@ -47,11 +47,19 @@
 
 ### Fixed
 
+- **Prompt-count fallback uses the server's message semantics.** Missing
+  `usage.prompt_tokens` now probes `/v1/messages/count_tokens` with the original
+  chat messages before trying `/tokenize`; this preserves chat-template and
+  literal special-token counts on Basalt. Route availability is cached
+  independently; fallback counts are cached only after a permanent count_tokens
+  404/405/501, while transient count failures are retried. Integral float
+  `input_tokens` values are accepted.
 - **Transient tokenize-probe failures no longer disable server tokenization
-  for the whole run.** Only HTTP 404/405/501 mark the endpoint permanently
-  unsupported; connection errors, timeouts, other statuses and malformed
-  200 responses leave no cache entry and are retried on a later request.
-  Positive per-request counts already cached keep priority.
+  for the whole run.** Only HTTP 404/405/501 and a messages-based `/tokenize`
+  400 mark the endpoint permanently unsupported; connection errors, timeouts,
+  other statuses and malformed 200 responses leave no cache entry and are
+  retried on a later request. Positive per-request counts already cached keep
+  priority.
 
 ## 26.12.2.2
 
