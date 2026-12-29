@@ -79,6 +79,23 @@ def load_corpus(corpus_dir: str | Path | None = None,
     return out
 
 
+def order_corpus(corpus: dict[str, list[Prompt]],
+                 category_order: list[str] | None = None) -> dict[str, list[Prompt]]:
+    """Order categories for a fixture run without dropping unlisted prompts.
+
+    ``load_corpus`` sorts filenames, which is deterministic but not the order
+    used by basalt-bench.  A configured order puts the requested fixtures first
+    and retains any additional categories in their loaded order.
+    """
+    if not category_order:
+        return corpus
+    ordered = {cat: corpus[cat] for cat in dict.fromkeys(category_order)
+               if cat in corpus}
+    ordered.update((cat, prompts) for cat, prompts in corpus.items()
+                   if cat not in ordered)
+    return ordered
+
+
 def with_nonce(messages: list[dict], nonce: str) -> list[dict]:
     """Prepend a unique tag to the first user message so repeated runs do NOT
     hit the server's prefix cache (honest prefill timing). See plan §3.3."""

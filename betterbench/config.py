@@ -25,6 +25,7 @@ class Config:
     warmup: int = 3                  # discarded runs per category
     runs_per_category: int = 20      # measured runs per category
     unique_nonce: bool = True        # defeat prefix cache (honest prefill)
+    category_order: list[str] | None = None  # optional fixture execution order
     run_single_stream: bool = True
 
     # concurrency sweep

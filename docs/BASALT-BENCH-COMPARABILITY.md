@@ -1,11 +1,12 @@
 # Basalt-bench-compatible BetterBench fixtures
 
-`config/bb-basalt-bench-fixtures.json` + `config/basalt-bench-corpus/` measure
+`config/bb-basalt-bench-parity.json` + `config/basalt-bench-corpus/` measure
 the three basalt-bench decode fixtures **conv**, **struct** and **prose** through
 the OpenAI chat API as a comparable proxy for
-`basalt-bench -t conv,struct,prose` (the profile sends one fresh global nonce
-per request to defeat prefix caching; basalt-bench sends fixed pre-tokenized
-prompts — see the caveats below):
+`basalt-bench -t conv,struct,prose`. The parity profile keeps the prompt text
+unchanged (`unique_nonce: false`) and executes categories in basalt's order
+(`conv`, `struct`, `prose`); basalt-bench still sends fixed pre-tokenized prompts
+— see the caveats below:
 
 | Category | Prompt | max_tokens | temperature |
 |---|---|---:|---:|
@@ -24,9 +25,21 @@ Example:
 ```bash
 python3 -m betterbench.cli run --no-update-check \
   --endpoint http://127.0.0.1:8080/v1 --model '<your-model>' \
-  --corpus config/basalt-bench-corpus --config config/bb-basalt-bench-fixtures.json \
+  --corpus config/basalt-bench-corpus --config config/bb-basalt-bench-parity.json \
   --no-html --out results-basalt-fixtures.json
 ```
+
+## Additive compatibility output
+
+Fresh `run` results include a top-level `compat` object without changing schema 3
+or any native BetterBench field. `compat.results` contains one row per fixture
+with `test`, `tok_s`, `tokens`, `decode_ms` and the contributing `runs` count;
+`compat.weighted` contains the corresponding sums and `Σtokens/Σdecode_ms` rate.
+`engine`, `engine_version` and `commit` identify the producing BetterBench tree.
+Only successful runs with both token evidence and a positive decode wall enter
+these sums. The values are derived from the client HTTP stream, not from
+basalt's engine-internal clock, and must not be treated as exact millisecond
+parity.
 
 ## Remaining caveats (still not identical to basalt-bench)
 

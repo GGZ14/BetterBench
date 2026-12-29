@@ -11,7 +11,8 @@ from pathlib import Path
 from . import CORPUS_VERSION, RESULTS_SCHEMA, __version__
 from .client import get_model_context, probe_endpoint
 from .config import REASONING_EFFORTS, Config
-from .corpus import load_corpus
+from .corpus import load_corpus, order_corpus
+from .compat import build_compat
 from .env import corpus_content_hash, fingerprint
 from .metrics import paired_compare
 from .html_report import render_html
@@ -206,7 +207,8 @@ def cmd_run(args):
     # need a corpus nor should record one they never read.
     needs_corpus = (cfg.run_single_stream
                     or (cfg.run_concurrency and not cfg.concurrency_multiturn))
-    corpus = load_corpus(args.corpus, args.categories) if needs_corpus else {}
+    corpus = (order_corpus(load_corpus(args.corpus, args.categories), cfg.category_order)
+              if needs_corpus else {})
     if not corpus and needs_corpus:
         if args.corpus:
             sys.exit(f"no prompts found in --corpus {args.corpus!r} "
@@ -236,6 +238,8 @@ def cmd_run(args):
                            {"categories": list(corpus.keys()),
                             "notes": dict(args.note or [])}),
     }
+    if needs_corpus:
+        results["env"]["fixture_order"] = list(corpus)
     results["env"]["corpus_hash"] = corpus_content_hash(
         corpus, synthetic=_synthetic_hash_input(cfg))
     # Which sources the prompts actually came from: the loaded corpus
@@ -313,6 +317,9 @@ def cmd_run(args):
     results["sample_gate"] = sample_gate(results)
     # Measurement provenance: what was timed and what the numbers compare to.
     results["measurement"] = build_measurement(results)
+    # Additive compatibility view for cross-tool fixture comparisons.  The
+    # schema version and all native BetterBench fields remain unchanged.
+    results["compat"] = build_compat(results)
     for issue in validate_results(results):
         print(f"warning: schema — {issue}")
 
@@ -348,7 +355,7 @@ def cmd_ab(args):
         "unique_nonce": args.unique_nonce,
         "chat_template_kwargs": args.chat_template_kwargs,
     })
-    corpus = load_corpus(args.corpus, args.categories)
+    corpus = order_corpus(load_corpus(args.corpus, args.categories), cfg.category_order)
     # An A/B result that doesn't record which box, which GPU or which day it ran
     # is not archivable — and A/B is this tool's headline claim. Built before the
     # sweep rather than after it, so `env.timestamp` is when the comparison
@@ -366,6 +373,7 @@ def cmd_ab(args):
     ab = {"schema": RESULTS_SCHEMA, "betterbench_version": __version__,
           "corpus_version": CORPUS_VERSION, "config": cfg.as_dict(),
           "env": env, **ab}
+    ab["env"]["fixture_order"] = list(corpus)
     ab["env"]["corpus_hash"] = corpus_content_hash(corpus)
     ab["env"]["corpus_sources"] = [f"corpus:{c}" for c in corpus]
     ab["measurement"] = build_measurement(ab)
