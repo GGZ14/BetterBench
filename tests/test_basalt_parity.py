@@ -10,6 +10,8 @@ from betterbench.cli import main
 from betterbench.compat import build_compat
 from betterbench.config import Config
 from betterbench.corpus import load_corpus, order_corpus
+from betterbench.env import corpus_content_hash
+from betterbench.prefill import prefill_descriptor
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -76,6 +78,49 @@ def test_run_emits_order_and_compat_without_changing_schema(server, tmp_path):
     assert results["schema"] == 3
     assert results["config"]["unique_nonce"] is False
     assert results["env"]["fixture_order"] == ["conv", "struct", "prose"]
+    corpus = order_corpus(
+        load_corpus(ROOT / "config/basalt-bench-corpus"),
+        Config.load(ROOT / "config/bb-basalt-bench-parity.json").category_order)
+    assert results["env"]["corpus_hash"] == corpus_content_hash(corpus)
+    assert results["env"]["corpus_sources"] == [
+        "corpus:conv", "corpus:struct", "corpus:prose"]
     assert list(results["single_stream"]) == ["conv", "struct", "prose"]
     assert [row["test"] for row in results["compat"]["results"]] == [
         "conv", "struct", "prose"]
+
+
+def test_run_hash_covers_basalt_fixture_and_synthetic_prefill(server, tmp_path):
+    cfg_data = json.loads(
+        (ROOT / "config/bb-basalt-bench-parity.json").read_text())
+    cfg_data.update({
+        "run_single_stream": True,
+        "run_prefill": True,
+        "run_concurrency": False,
+        "prefill_depths": [32],
+        "prefill_runs": 1,
+        "prefill_warmup": 0,
+        "prefill_max_tokens": 1,
+        "max_model_len": 4096,
+    })
+    cfg_path = tmp_path / "parity-with-prefill.json"
+    cfg_path.write_text(json.dumps(cfg_data))
+    out = tmp_path / "results.json"
+    main([
+        "run", "--endpoint", server(), "--model", "mock",
+        "--decode", "--prefill", "--categories", "conv",
+        "--corpus", str(ROOT / "config/basalt-bench-corpus"),
+        "--config", str(cfg_path), "--passes", "1", "--warmup", "0",
+        "--out", str(out), "--no-html",
+    ])
+    results = json.loads(out.read_text())
+    cfg = Config.load(cfg_path)
+    corpus = order_corpus(
+        load_corpus(ROOT / "config/basalt-bench-corpus", ["conv"]),
+        cfg.category_order)
+    synthetic = {"prefill": prefill_descriptor(cfg)}
+    assert results["env"]["corpus_hash"] == corpus_content_hash(
+        corpus, synthetic=synthetic)
+    assert results["env"]["corpus_hash"] != corpus_content_hash(corpus)
+    assert results["env"]["corpus_sources"] == [
+        "corpus:conv", "synthetic:prefill"]
+    assert results["prefill"]
