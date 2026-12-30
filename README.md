@@ -16,6 +16,27 @@ summarization and chat. Compare two servers with a paired A/B test, or open the
 The screenshots show a five-pass Qwen4 smoke test recorded with BetterBench 0.6.1
 and rendered with 26.12.1.1.
 
+### Result provenance (schema 3)
+
+Fresh `results.json` / `ab.json` envelopes record a `measurement` block
+(timing source, per-phase token-source counts, comparability caveat), a
+64-hex `corpus_hash`, and the client code revision (`-dirty` when the tree had
+uncommitted changes). The hash covers loaded corpus content and, for active
+synthetic phases, versioned prefill/multiturn source descriptors (cache and
+multiturn concurrency are separate); random nonces and server-generated replies
+are excluded. Completion-token counts fall back to streamed chunks
+(`local_fallback`) when usage is unusable; an optional server-side prompt-count
+probe can supply missing `prompt_tokens`. It prefers `/v1/messages/count_tokens`
+with the original chat messages; on Basalt/Anthropic-compatible endpoints this
+matches chat usage. It falls back to origin-root `/tokenize` for compatibility;
+both are labelled `server_tokenize` (`mixed` when completion tokens also fell
+back).
+Schema ≤2 envelopes remain readable; their short hashes and
+missing measurement blocks render as legacy/unknown rather than as proven
+values. Schema-3 hashes from old synthetic-phase runs were corpus-only and are
+not directly comparable with new descriptor-aware hashes.
+
+
 ## Install
 
 ```bash
@@ -191,7 +212,9 @@ it was computed over. A run cut off before `</think>` is recorded as `unknown`, 
 answer.
 
 **Prompt-processing (prefill) sweep** — prefill throughput (prompt tokens ÷ TTFT) at
-increasing input depth (2K → 64K), with a cold prefix cache and tiny decode, so you see how
+increasing input depth (2K → 64K), with a cold prefix cache by default (each pass carries a
+fresh nonce; `--prefill-cacheable` deliberately sends the identical prompt to measure
+warm-cache reuse instead) and tiny decode, so you see how
 prompt processing scales for long-context / RAG / big-file workloads. This sweep is the only
 place BetterBench reports prefill throughput: on the short prompts of the single-stream
 corpus, TTFT is mostly fixed per-request overhead rather than prefill work, so a per-category

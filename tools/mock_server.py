@@ -21,7 +21,13 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                  no_usage: bool = False, reasoning: str = "off",
                  reasoning_tokens: int = 0, finish_reason: str = "stop",
                  api_key: str | None = None, burst: int = 1,
-                 prefix_cache: bool = False):
+                 prefix_cache: bool = False,
+                 models_404: bool = False, health_200: bool = False,
+                 no_prompt_tokens: bool = False,
+                 count_tokens: int | None = None,
+                 tokenize_tokens: int | None = None,
+                 tokenize_field: str = "tokens",
+                 tokenize_content_only: bool = False):
     """Build the request handler.
 
     Beyond the fixed-timing defaults (one token per chunk, which is what the
@@ -48,6 +54,8 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                           handler remembers every request it has seen and
                           credits the longest shared message prefix, the way a
                           real cache serves a replayed multi-turn history
+      tokenize_content_only reject messages-based /tokenize requests with 400,
+                          like Basalt's content-only endpoint
     """
     seen: list[list[tuple[str, str]]] = []   # past requests, as (role, content)
 
@@ -89,7 +97,16 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
             if not self._preauthorized():
                 self._unauthorized()
                 return
-            if self.path.rstrip("/").endswith("/v1/models"):
+            if self.path.rstrip("/").endswith("/health") and health_200:
+                body = b'{"status": "ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.rstrip("/").endswith("/v1/models") and models_404:
+                self.send_error(404)
+            elif self.path.rstrip("/").endswith("/v1/models"):
                 entry = {"id": "mock"}
                 if max_ctx:                      # advertise context like vLLM does
                     entry["max_model_len"] = max_ctx
@@ -108,6 +125,39 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
                 return
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
+            if self.path.rstrip("/").endswith("/messages/count_tokens"):
+                if count_tokens is None:
+                    self.send_error(404)
+                    return
+                payload = json.dumps({"input_tokens": count_tokens}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path.rstrip("/").endswith("/tokenize"):
+                if tokenize_tokens is None:
+                    self.send_error(404)
+                    return
+                if tokenize_content_only and "messages" in body:
+                    payload = json.dumps({
+                        "error": {"type": "invalid_request_error",
+                                  "message": "content: a string"}}).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                payload = json.dumps(
+                    {tokenize_field: list(range(tokenize_tokens))}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             n = min(int(body.get("max_tokens", tokens)), tokens)
             # realistic prompt token count (~4 chars/token) so the prefill sweep
             # produces meaningful numbers under test
@@ -194,12 +244,18 @@ def make_handler(ttft_ms: float, itl_ms: float, tokens: int, max_ctx: int = 0, *
             last = {"choices": [{"delta": {}, "finish_reason": finish_reason}]}
             if not no_usage:
                 comp = n + usage_extra_tokens
-                last["usage"] = {"prompt_tokens": prompt_tokens,
-                                 "completion_tokens": comp,
-                                 "total_tokens": prompt_tokens + comp}
+                last["usage"] = {"completion_tokens": comp}
+                if not no_prompt_tokens:
+                    last["usage"].update({
+                        "prompt_tokens": prompt_tokens,
+                        "total_tokens": prompt_tokens + comp,
+                    })
                 if prefix_cache:
                     last["usage"]["prompt_tokens_details"] = \
                         {"cached_tokens": cached_tokens}
+                if reasoning_tokens > 0 and reasoning != "off":
+                    last["usage"]["completion_tokens_details"] = {
+                        "reasoning_tokens": min(reasoning_tokens, comp)}
             sse(last)
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()

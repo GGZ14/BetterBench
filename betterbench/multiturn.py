@@ -29,7 +29,13 @@ import random
 from .client import RunResult, is_context_length_error, stream_chat
 from .config import Config
 from .corpus import nonce
-from .prefill import _filler
+from .prefill import _filler, filler_descriptor, format_nonce_tag, nonce_descriptor
+
+# Bump when the seed/follow-up templates or their generation algorithm changes.
+MULTITURN_SOURCE_VERSION = 1
+_SEED_PREFIX = ("Read the following context; answer every question from it "
+                "alone.\n\n")
+_SEED_SUFFIX = "\n\nAcknowledge that you have read it."
 
 # Short follow-ups: the turn being measured is the prefill of the *replayed*
 # history, so the question's own length only dilutes the hit ratio.
@@ -51,12 +57,38 @@ def make_session_turns(seed_tokens: int, nonce_tag: str | None, turns: int,
     context, then `turns`-1 short follow-ups. The runner interleaves the
     server's replies between them."""
     body = _filler(max(64, seed_tokens * 4), nonce_tag)
-    tag = f"[bb:{nonce_tag}] " if nonce_tag else ""
-    seed = (f"{tag}Read the following context; answer every question from it "
-            f"alone.\n\n{body}\n\nAcknowledge that you have read it.")
+    seed = f"{format_nonce_tag(nonce_tag)}{_SEED_PREFIX}{body}{_SEED_SUFFIX}"
     return [{"role": "user", "content": seed}] + [
         {"role": "user", "content": ask}
         for ask in rng.choices(_FOLLOWUPS, k=max(0, turns - 1))]
+
+
+def multiturn_descriptor(cfg, *, concurrency: bool = False) -> dict:
+    """Describe the synthetic seed/follow-up source for one active phase.
+
+    Cache sessions and concurrency slots are different workloads. Keeping them
+    in separate descriptors prevents two runs with different session counts from
+    receiving the same fixture hash.
+    """
+    config = {
+        "seed_tokens": cfg.cache_seed_tokens,
+        "turns": cfg.cache_turns,
+        "reply_max_tokens": cfg.cache_reply_max_tokens,
+    }
+    if concurrency:
+        config["levels"] = list(cfg.concurrency_levels)
+    else:
+        config["sessions"] = cfg.cache_sessions
+    return {
+        "source": "multiturn",
+        "mode": "concurrency" if concurrency else "cache",
+        "version": MULTITURN_SOURCE_VERSION,
+        "filler": filler_descriptor(),
+        "nonce": nonce_descriptor(),
+        "seed": {"prefix": _SEED_PREFIX, "suffix": _SEED_SUFFIX},
+        "followups": list(_FOLLOWUPS),
+        "config": config,
+    }
 
 
 async def run_session(endpoint: str, model: str, asks: list[dict],
@@ -68,8 +100,11 @@ async def run_session(endpoint: str, model: str, asks: list[dict],
     rejection, any other request error, or the last turn."""
     msgs: list[dict] = []
     out: list[RunResult] = []
-    extra = ({"reasoning_effort": cfg.reasoning_effort}
-             if cfg.reasoning_effort is not None else None)
+    extra: dict = {}
+    if cfg.reasoning_effort is not None:
+        extra["reasoning_effort"] = cfg.reasoning_effort
+    extra.update(cfg.extra_body() or {})
+    extra = extra or None
     for k, ask in enumerate(asks):
         msgs = msgs + [ask]
         # Greedy like the prefill sweep: the turn measures replayed-prefix
@@ -129,6 +164,7 @@ async def cache_sweep(endpoint: str, model: str, cfg: Config, log=print,
                 "noncached_tps": (max(0, pt - ct) / (r.ttft_ms / 1000.0)
                                   if pt and ct is not None and r.ttft_ms else None),
                 "completion_tokens": r.completion_tokens, "decode_tps": r.decode_tps,
+                "token_source": getattr(r, "token_source", None),
             })
         out["sessions"].append({"session": s, "turns": turns, "stopped": stopped})
         if stopped:

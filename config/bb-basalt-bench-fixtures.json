@@ -1,0 +1,13 @@
+{
+  "temperature": 0.6,
+  "greedy": false,
+  "chat_template_kwargs": {"enable_thinking": false},
+  "warmup": 1,
+  "runs_per_category": 5,
+  "unique_nonce": true,
+  "run_single_stream": true,
+  "run_concurrency": false,
+  "run_prefill": false,
+  "weights": {"conv": 1.0, "struct": 1.0, "prose": 1.0},
+  "timeout_s": 1800.0
+}

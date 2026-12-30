@@ -27,15 +27,49 @@ def _reasoning_body(cfg: Config) -> dict | None:
     return {"reasoning_effort": cfg.reasoning_effort}
 
 
+def _extra_body(cfg: Config) -> dict | None:
+    """One request-body overlay for every call site: reasoning effort plus any
+    explicit chat_template_kwargs. Both are top-level OpenAI body fields, so a
+    plain merge is correct; None keeps the server default body unchanged."""
+    body: dict = {}
+    body.update(cfg.extra_body() or {})
+    body.update(_reasoning_body(cfg) or {})
+    return body or None
+
+
+def _prompt_temp(cfg: Config, p: Prompt) -> float:
+    """Effective sampling temperature for one prompt: an explicit --greedy
+    run wins over per-prompt temperatures; otherwise the corpus override
+    wins over the run-level temperature."""
+    if cfg.greedy:
+        return 0.0
+    return p.temperature if p.temperature is not None else cfg.effective_temp()
+
+
+def _effective_tokens(r) -> int:
+    """Validated token count: a positive int completion_tokens, else the
+    chunk count. Bool/string usage values never reach the aggregates."""
+    ct = getattr(r, "completion_tokens", None)
+    if isinstance(ct, int) and not isinstance(ct, bool) and ct > 0:
+        return ct
+    n = getattr(r, "n_chunks", None)
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+
+
 async def _one(endpoint: str, model: str, p: Prompt, cfg: Config,
                rng: random.Random, api_key: str | None = None) -> RunResult:
     msgs = with_nonce(p.messages, nonce(rng)) if cfg.unique_nonce else p.messages
-    return await stream_chat(
+    temp = _prompt_temp(cfg, p)
+    res = await stream_chat(
         endpoint, model, msgs,
-        max_tokens=p.max_tokens, temperature=cfg.effective_temp(),
-        top_p=cfg.top_p, top_k=cfg.top_k, seed=cfg.seed,
+        max_tokens=p.max_tokens,
+        temperature=temp,
+        top_p=cfg.top_p, top_k=cfg.top_k,
+        seed=p.seed if p.seed is not None else cfg.seed,
         category=p.category, prompt_id=p.id, timeout=cfg.timeout_s,
-        api_key=api_key, extra_body=_reasoning_body(cfg))
+        api_key=api_key, extra_body=_extra_body(cfg))
+    res.temperature = temp
+    return res
 
 
 # --------------------------------------------------------------------------- #
@@ -95,7 +129,9 @@ async def concurrency_sweep(endpoint: str, model: str,
         if ctx_skip:
             out.append({
                 "level": level, "requests": planned, "ok": 0, "wall_s": 0.0,
-                "aggregate_tps": 0.0, "ttft_ms": [], "decode_tps": [],
+                "aggregate_tps": 0.0, "end_to_end_tps": 0.0,
+                "aggregate_decode_tps": None, "decode_wall_s": 0.0,
+                "ttft_ms": [], "decode_tps": [],
                 "tokens_per_update": [], "cached_tokens": [], "batched_runs": 0,
                 "sessions": level, "sessions_ok": 0, "skipped": ctx_skip,
                 "seed_ttft_ms": [], "replay_ttft_ms": [], "replay_hit_pct": [],
@@ -139,12 +175,35 @@ async def concurrency_sweep(endpoint: str, model: str,
         await asyncio.gather(*(worker(i) for i in range(n_tasks)))
         wall = time.perf_counter() - t0
         ok = [r for r in recs if r.ok]
-        comp = sum((r.completion_tokens or 0) for r in ok)
+        comp = sum(_effective_tokens(r) for r in ok)
+        # Numerator and denominator of the weighted decode rate must cover the
+        # same runs and the same token definition as per-run decode_tps
+        # ((tokens - 1) / decode_wall; the first token belongs to TTFT): a run
+        # without decode_wall_ms, or with <=1 token, contributes neither.
+        _elig = [r for r in ok if (getattr(r, "decode_wall_ms", None) or 0.0) > 0
+                 and _effective_tokens(r) > 1]
+        comp_decode = sum(_effective_tokens(r) - 1 for r in _elig)
+        # Two aggregates, deliberately separate: the token-weighted
+        # decode rate sum((tokens-1))/sum(decode_wall) over eligible runs —
+        # queueing and inter-request pauses excluded, comparable across levels —
+        # and the end-to-end wall value comp/wall, which includes them. aggregate_tps
+        # keeps its historical name/value for old readers; end_to_end_tps is
+        # the explicit label.
+        decode_wall_s = sum((getattr(r, "decode_wall_ms", None) or 0.0)
+                            for r in _elig) / 1000.0
         row = {
             "level": level,
             "requests": planned if multiturn else len(recs),
             "ok": len(ok), "wall_s": wall,
             "aggregate_tps": (comp / wall) if wall else 0.0,
+            "end_to_end_tps": (comp / wall) if wall else 0.0,
+            "aggregate_decode_tps": (comp_decode / decode_wall_s) if decode_wall_s > 0
+                                    else None,
+            "decode_tokens": comp_decode,
+            "decode_wall_s": decode_wall_s,
+            "cached_share": [r.cached_tokens / r.prompt_tokens for r in ok
+                             if getattr(r, "prompt_tokens", None)
+                             and getattr(r, "cached_tokens", None) is not None],
             "ttft_ms": [r.ttft_ms for r in ok if r.ttft_ms],
             "decode_tps": [r.decode_tps for r in ok if r.decode_tps],
             # Per-request gap series would dwarf the rest of the file at this
@@ -155,6 +214,7 @@ async def concurrency_sweep(endpoint: str, model: str,
             "cached_tokens": [r.cached_tokens for r in ok
                               if r.cached_tokens is not None],
             "batched_runs": sum(1 for r in ok if r.chunk_token_mismatch),
+            "token_sources": [getattr(r, "token_source", None) or "unknown" for r in ok],
         }
         if multiturn:
             # Hit needs the prompt denominator the pooled row never stored;
@@ -162,6 +222,8 @@ async def concurrency_sweep(endpoint: str, model: str,
             row.update({
                 "sessions": level,
                 "sessions_ok": sessions_ok,
+                "seed_cached_tokens": [r.cached_tokens for r in seeds
+                                       if r.ok and r.cached_tokens is not None],
                 "seed_ttft_ms": [r.ttft_ms for r in seeds
                                  if r.ok and r.ttft_ms],
                 "replay_ttft_ms": [r.ttft_ms for r in replays
@@ -192,7 +254,10 @@ async def prefill_sweep(endpoint: str, model: str, cfg: Config, log=print,
 
     The nonce RNG is seeded from OS entropy, so no two invocations send the
     same prompt: a lane that keeps its cache warm between runs (a RAM/SSD KV
-    tier) has nothing from a previous run to serve back.
+    tier) has nothing from a previous run to serve back. This is independent of
+    `unique_nonce`, which decorates only the decode corpus: the prefill sweep
+    stays honest even with `--no-unique-nonce`. `prefill_cacheable` is the one
+    deliberate exception and sends the identical prompt every pass.
     """
     # Entropy-seeded on purpose: a fixed seed replays the same nonces, hence the
     # same prompts, on every run, and a persistent KV tier (RAM/SSD) would serve
@@ -216,15 +281,15 @@ async def prefill_sweep(endpoint: str, model: str, cfg: Config, log=print,
 
         async def one():
             # A fresh nonce per pass reseeds the body as well as tagging the
-            # front, so no block of this prompt has been seen before; None
-            # asks for the identical, cacheable prompt every time.
+            # front, so no block of this prompt has been seen before. Only
+            # `prefill_cacheable` asks for the identical, cacheable prompt.
             msgs = make_prefill_messages(
-                depth, nonce(rng) if cfg.unique_nonce else None)
+                depth, None if cfg.prefill_cacheable else nonce(rng))
             return await stream_chat(endpoint, model, msgs,
                                      max_tokens=cfg.prefill_max_tokens, temperature=0.0,
                                      top_p=cfg.top_p, top_k=cfg.top_k, seed=cfg.seed,
                                      category="prefill", prompt_id=f"pp{depth}",
-                                     extra_body=_reasoning_body(cfg),
+                                     extra_body=_extra_body(cfg),
                                      timeout=cfg.timeout_s, api_key=api_key)
 
         rejected = False
@@ -255,7 +320,14 @@ async def prefill_sweep(endpoint: str, model: str, cfg: Config, log=print,
                                   if r.tokens_per_update],
             "cached_tokens": [r.cached_tokens for r in ok
                               if r.cached_tokens is not None],
+            # Per-run share, aligned by run rather than by position: cached_tokens
+            # can be absent on individual runs, so zipping the two filtered lists
+            # would pair values from different runs.
+            "cached_share": [r.cached_tokens / r.prompt_tokens for r in ok
+                             if r.prompt_tokens and r.cached_tokens is not None],
             "batched_runs": sum(1 for r in ok if r.chunk_token_mismatch),
+            "cacheable": cfg.prefill_cacheable,
+            "token_sources": [getattr(r, "token_source", None) or "unknown" for r in ok],
         })
     return out
 
@@ -273,6 +345,16 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
     a_itl: list[float] = []; b_itl: list[float] = []
     batched = False
     n_failed = 0
+    call_temps: list[float] = []
+    call_sources: list[str] = []
+    temps_by_cat: dict[str, list[float]] = {}
+    sources_a: list[str] = []
+    sources_b: list[str] = []
+    attempted = {"a": 0, "b": 0}
+    failed = {"a": 0, "b": 0}
+    pair_mismatch = False
+    wtok_a = wtok_b = 0
+    wwall_a = wwall_b = 0.0
 
     def med(samples):
         return float(np.median(samples)) if samples else None
@@ -281,17 +363,25 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
         # A null A/B (same endpoint for a and b) gets a's key for both calls —
         # correct when the box is one server, and the keys are equal when they
         # are not.
+        side = "a" if ep == endpoint_a else "b"
+        attempted[side] += 1
         key = api_key_a if ep == endpoint_a else api_key_b
+        temp = _prompt_temp(cfg, p)
         r = await stream_chat(ep, model, msgs, max_tokens=p.max_tokens,
-                             temperature=cfg.effective_temp(), top_p=cfg.top_p,
-                             top_k=cfg.top_k, seed=cfg.seed, timeout=cfg.timeout_s,
-                             api_key=key, extra_body=_reasoning_body(cfg))
+                             temperature=temp,
+                             top_p=cfg.top_p,
+                             top_k=cfg.top_k,
+                             seed=p.seed if p.seed is not None else cfg.seed,
+                             timeout=cfg.timeout_s,
+                             api_key=key, extra_body=_extra_body(cfg))
+        r.temperature = temp
         if not r.ok:
             # A pair only counts when BOTH calls succeed, so a mis-keyed
             # endpoint 401s every call and the sweep would otherwise end as a
             # silent "pairs: 0". Surface each failure like the sibling phases.
             nonlocal n_failed
             n_failed += 1
+            failed[side] += 1
             log(f"  ! {ep}: {r.error}")
         return r
 
@@ -316,6 +406,23 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
                 and ma is not None and mb is not None:
             a_tps.append(ra.decode_tps); b_tps.append(rb.decode_tps)
             a_itl.append(ma); b_itl.append(mb)
+            # Provenance covers measured pairs only: warmup and unpaired calls
+            # are not measurement runs and must not enter the counts.
+            call_temps += [ra.temperature, rb.temperature]
+            _sa = getattr(ra, "token_source", None) or "unknown"
+            _sb = getattr(rb, "token_source", None) or "unknown"
+            if _sa != _sb:
+                pair_mismatch = True
+            sources_a.append(_sa)
+            sources_b.append(_sb)
+            wtok_a += _effective_tokens(ra) - 1
+            wtok_b += _effective_tokens(rb) - 1
+            wwall_a += (ra.decode_wall_ms or 0.0) / 1000.0
+            wwall_b += (rb.decode_wall_ms or 0.0) / 1000.0
+            temps_by_cat.setdefault(p.category, []).extend(
+                [ra.temperature, rb.temperature])
+            call_sources += [getattr(ra, "token_source", None) or "unknown",
+                             getattr(rb, "token_source", None) or "unknown"]
             if ra.chunking == "batched" or rb.chunking == "batched":
                 batched = True
         if len(a_tps) >= cfg.ab_min_pairs:
@@ -326,6 +433,11 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
                 break
 
     tps = paired_compare(a_tps, b_tps, "decode_tps", cfg.conf, higher_is_better=True)
+    tps_dict = tps.as_dict()
+    if pair_mismatch:
+        # Never serialize a winner computed from mismatched token counters.
+        tps_dict["significant"] = False
+        tps_dict["verdict"] = "inconclusive — token sources differ per pair"
     if not a_tps and n_failed:
         log(f"[ab] no pairs survived: {n_failed} failed calls "
             f"(a pair counts only when both succeed) — see errors above")
@@ -343,7 +455,18 @@ async def paired_ab(endpoint_a: str, endpoint_b: str, model: str,
                  if len(a_tps) > 1 else 0.0)
     return {
         "endpoint_a": endpoint_a, "endpoint_b": endpoint_b, "model": model,
-        "pairs": len(a_tps), "decode_tps": tps.as_dict(),
+        "token_sources": call_sources, "temperatures": call_temps,
+        "sources_by_side": {"a": sources_a, "b": sources_b},
+        "attempted_calls": attempted, "failed_calls": failed,
+        "weighted": {
+            "a_tps": (wtok_a / wwall_a) if wwall_a > 0 else None,
+            "b_tps": (wtok_b / wwall_b) if wwall_b > 0 else None,
+            "pct_diff": ((wtok_b / wwall_b) / (wtok_a / wwall_a) - 1) * 100
+                        if wwall_a > 0 and wwall_b > 0 and wtok_a > 0 else None},
+        "temperatures_by_category": {c: sorted(set(v))
+                                       for c, v in temps_by_cat.items()},
+        "pairs": len(a_tps), "decode_tps": tps_dict,
+        "pair_source_mismatch": pair_mismatch,
         "gap_median": {**itl.as_dict(), "batched": batched},
         "conf": cfg.conf, "target_mde_pct": cfg.target_mde_pct,
         "paired_cv": paired_cv,

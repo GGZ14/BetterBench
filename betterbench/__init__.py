@@ -1,5 +1,5 @@
 """BetterBench — real-world, percentile-based LLM inference benchmark."""
 
-__version__ = "26.12.2.2"
+__version__ = "26.12.3.0"
 CORPUS_VERSION = "1.0"
-RESULTS_SCHEMA = 2
+RESULTS_SCHEMA = 3

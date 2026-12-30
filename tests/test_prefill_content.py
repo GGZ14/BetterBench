@@ -97,13 +97,18 @@ def test_a_tiny_depth_still_builds(server):
 
 
 # --------------------------------------------------------------------------- #
-# Wiring: the sweep honours unique_nonce
+# Wiring: the sweep stays cold regardless of the corpus nonce
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("unique,distinct_bodies", [(True, True), (False, False)])
-def test_the_sweep_reseeds_every_pass_unless_told_not_to(server, monkeypatch,
-                                                         unique, distinct_bodies):
-    """unique_nonce=False is the deliberate warm-cache measurement; the default
-    must send a body no block of which the server has seen before."""
+@pytest.mark.parametrize("unique,cacheable,distinct_bodies", [
+    (True, False, True), (False, False, True), (False, True, False),
+    (True, True, False),
+])
+def test_the_sweep_reseeds_every_pass_unless_prefill_cacheable(server, monkeypatch,
+                                                               unique, cacheable,
+                                                               distinct_bodies):
+    """--no-unique-nonce only decorates the decode corpus; a prefill sweep with
+    repeated prefixes measures cache lookups instead of prompt processing. Only
+    --prefill-cacheable (prefill_cacheable=True) asks for a warm cache."""
     import betterbench.runner as runner
 
     sent = []
@@ -116,7 +121,7 @@ def test_the_sweep_reseeds_every_pass_unless_told_not_to(server, monkeypatch,
 
     monkeypatch.setattr(runner, "make_prefill_messages", record)
     cfg = Config(prefill_depths=[300], prefill_runs=3, prefill_warmup=0,
-                 unique_nonce=unique)
+                 unique_nonce=unique, prefill_cacheable=cacheable)
     asyncio.run(runner.prefill_sweep(server(), "mock", cfg, log=lambda *a: None))
 
     assert len(sent) == 3

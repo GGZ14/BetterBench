@@ -43,6 +43,8 @@ class Prompt:
     output_len_bucket: str     # short | medium | long
     max_tokens: int
     messages: list[dict]
+    temperature: float | None = None   # per-prompt override (e.g. basalt-bench fixtures)
+    seed: int | None = None            # per-prompt sampling seed override
 
     @classmethod
     def from_obj(cls, o: dict) -> "Prompt":
@@ -53,6 +55,8 @@ class Prompt:
             output_len_bucket=o.get("output_len_bucket", "medium"),
             max_tokens=int(o.get("max_tokens", 512)),
             messages=o["messages"],
+            temperature=float(o["temperature"]) if o.get("temperature") is not None else None,
+            seed=int(o["seed"]) if o.get("seed") is not None else None,
         )
 
 
@@ -73,6 +77,23 @@ def load_corpus(corpus_dir: str | Path | None = None,
         if prompts:
             out[cat] = prompts
     return out
+
+
+def order_corpus(corpus: dict[str, list[Prompt]],
+                 category_order: list[str] | None = None) -> dict[str, list[Prompt]]:
+    """Order categories for a fixture run without dropping unlisted prompts.
+
+    ``load_corpus`` sorts filenames, which is deterministic but not the order
+    used by basalt-bench.  A configured order puts the requested fixtures first
+    and retains any additional categories in their loaded order.
+    """
+    if not category_order:
+        return corpus
+    ordered = {cat: corpus[cat] for cat in dict.fromkeys(category_order)
+               if cat in corpus}
+    ordered.update((cat, prompts) for cat, prompts in corpus.items()
+                   if cat not in ordered)
+    return ordered
 
 
 def with_nonce(messages: list[dict], nonce: str) -> list[dict]:

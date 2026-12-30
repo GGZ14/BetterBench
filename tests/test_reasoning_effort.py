@@ -47,7 +47,7 @@ def test_run_effort(server, tmp_path, chats, capsys, config, flags, expected):
     else:
         assert all(body["reasoning_effort"] == expected for body in chats)
         assert f"requested reasoning effort: {expected}" in html
-        assert html.index(f"requested reasoning effort: {expected}") < html.index("cold prefix cache")
+        assert html.index(f"requested reasoning effort: {expected}") < html.index("intended cold")
         assert f"**requested reasoning effort**: {expected}" in markdown
 
 
@@ -78,7 +78,7 @@ def test_gallery_and_pair_effort(tmp_path):
     # HTML header keeps the two prefix-cache chips adjacent when cache hits occur.
     cached_html = render_html(disabled)
     assert (cached_html.index("requested reasoning effort: none")
-            < cached_html.index("cold prefix cache (nonce)")
+            < cached_html.index("corpus prefix cache: cold (nonce)")
             < cached_html.index("2 from server prefix cache"))
 
     gallery = render_gallery(tmp_path)
@@ -123,3 +123,59 @@ def test_invalid_config_effort(tmp_path):
     cfg.write_text('{"reasoning_effort": 0}')
     with pytest.raises(SystemExit, match="reasoning_effort"):
         main(["run", "--endpoint", "http://invalid", "--model", "mock", "--config", str(cfg)])
+
+
+def test_gallery_prefill_chip_and_mismatch_flag(tmp_path):
+    from betterbench.gallery import mismatch_chips
+    warm = {"corpus_version": "1", "config": {"unique_nonce": True,
+                                              "prefill_cacheable": True},
+            "prefill": [{"target_depth": 8000, "pp_tps": [20]}]}
+    cold = {"corpus_version": "1", "config": {"unique_nonce": True,
+                                              "prefill_cacheable": False},
+            "prefill": [{"target_depth": 8000, "pp_tps": [20]}]}
+    chips = mismatch_chips(warm, cold)
+    assert any("prefill cacheable" in c for c in chips), chips
+    from betterbench.gallery import render_gallery
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "results.json").write_text(json.dumps(warm))
+    gallery = render_gallery(tmp_path)
+    assert "prefill: warm (deliberately cacheable)" in gallery
+
+
+def test_gallery_mismatch_flags_per_prompt_temperature_overrides():
+    from betterbench.gallery import mismatch_chips
+    a = {"corpus_version": "1", "config": {"unique_nonce": True, "temperature": 0.6},
+         "single_stream": {"conv": [{"ok": True, "temperature": 0.6}],
+                           "struct": [{"ok": True, "temperature": 0.0}]}}
+    b = {"corpus_version": "1", "config": {"unique_nonce": True, "temperature": 0.6},
+         "single_stream": {"conv": [{"ok": True, "temperature": 0.6}]}}
+    chips = mismatch_chips(a, b)
+    assert any("per-prompt temperature overrides" in c for c in chips), chips
+    same = mismatch_chips(b, b)
+    assert not any("per-prompt temperature" in c for c in same), same
+
+
+def test_gallery_mismatch_catches_temperature_reassignment():
+    from betterbench.gallery import mismatch_chips
+    a = {"corpus_version": "1", "config": {"unique_nonce": True, "temperature": 0.6},
+         "single_stream": {"conv": [{"ok": True, "temperature": 0.6}],
+                           "struct": [{"ok": True, "temperature": 0.0}]}}
+    b = {"corpus_version": "1", "config": {"unique_nonce": True, "temperature": 0.6},
+         "single_stream": {"conv": [{"ok": True, "temperature": 0.0}],
+                           "struct": [{"ok": True, "temperature": 0.6}]}}
+    chips = mismatch_chips(a, b)
+    assert any("per-prompt temperature overrides" in c for c in chips), chips
+    assert not any("per-prompt temperature" in c for c in mismatch_chips(a, a))
+
+
+def test_gallery_mismatch_flags_revision_and_tokenization():
+    from betterbench.gallery import mismatch_chips
+    a = {"corpus_version": "1", "config": {"unique_nonce": True},
+         "env": {"host": "h", "revision": "a" * 40},
+         "measurement": {"tokenization": "server_usage"}}
+    b = {"corpus_version": "1", "config": {"unique_nonce": True},
+         "env": {"host": "h", "revision": "b" * 40},
+         "measurement": {"tokenization": "local_fallback"}}
+    chips = mismatch_chips(a, b)
+    assert any("code revision" in c for c in chips), chips
+    assert any("tokenization" in c for c in chips), chips

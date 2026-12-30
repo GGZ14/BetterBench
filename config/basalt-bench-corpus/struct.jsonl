@@ -1,0 +1,1 @@
+{"id":"basalt-struct-v1","category":"struct","input_len_bucket":"short","output_len_bucket":"long","max_tokens":8192,"temperature":0.0,"messages":[{"role":"user","content":"Return a JSON array describing eight realistic software deployment checks. Each object must contain check, purpose, expected, and failure_action fields. Return valid JSON only."}]}

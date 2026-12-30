@@ -4,6 +4,31 @@
 
 ### Added
 
+- **Measurement provenance (results schema 3).** Fresh results carry a
+  `measurement` block (timing source, tokenization source per run, and the
+  comparability caveat), a full 64-hex `corpus_hash` over the corpus content
+  actually sent, and a code revision that is marked `-dirty` when the tree
+  had uncommitted changes. Token-weighted decode aggregates now use the
+  same eligible population and `(tokens − 1) / decode wall` definition as the
+  per-run rates. Schema ≤2 envelopes remain readable.
+- **`--prefill-cacheable`.** The prefill sweep is cold per pass by default;
+  this flag deliberately sends the byte-identical prompt on every pass to
+  measure warm prefix-cache reuse. Reports show the prefix-cache hit share
+  per depth and warn when it dominates.
+- **Per-prompt `temperature` in corpora**, plus a basalt-bench-compatible
+  conv/struct/prose corpus and profile
+  (`config/basalt-bench-corpus/`, `config/bb-basalt-bench-fixtures.json`).
+- **`--unique-nonce` / `--no-unique-nonce` and `--chat-template-kwargs`**
+  request controls (run and paired A/B).
+
+### Changed
+
+- **The prefill sweep no longer follows `--no-unique-nonce`.** Each prefill
+  pass carries a fresh nonce unless `--prefill-cacheable` is set, so the
+  sweep measures prompt processing instead of cache lookups even when the
+  decode corpus is kept warm. Results schema bumped to 3 (64-hex corpus
+  hash and the measurement block required from schema 3).
+
 - **Multi-turn prefix-cache sweep.** `betterbench run --cache` (or
   `--with-cache` to append onto a full run) measures the
   way an agent stresses a prefix cache: each session opens with a long fresh
@@ -19,6 +44,22 @@
   replaces single-shot requests with simultaneous conversations — one session
   per level slot, each advancing its own history — which puts eviction
   pressure on the cache between sessions, not just reuse inside one.
+
+### Fixed
+
+- **Prompt-count fallback uses the server's message semantics.** Missing
+  `usage.prompt_tokens` now probes `/v1/messages/count_tokens` with the original
+  chat messages before trying `/tokenize`; this preserves chat-template and
+  literal special-token counts on Basalt. Route availability is cached
+  independently; fallback counts are cached only after a permanent count_tokens
+  404/405/501, while transient count failures are retried. Integral float
+  `input_tokens` values are accepted.
+- **Transient tokenize-probe failures no longer disable server tokenization
+  for the whole run.** Only HTTP 404/405/501 and a messages-based `/tokenize`
+  400 mark the endpoint permanently unsupported; connection errors, timeouts,
+  other statuses and malformed 200 responses leave no cache entry and are
+  retried on a later request. Positive per-request counts already cached keep
+  priority.
 
 ## 26.12.2.2
 
